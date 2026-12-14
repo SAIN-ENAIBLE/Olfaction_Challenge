@@ -25,7 +25,6 @@ import torch
 from rdkit import Chem
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score, label_ranking_average_precision_score
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
@@ -35,7 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from chemeleon_fingerprint import CheMeleonFingerprint  # noqa: E402
+from load_data import load_fold
 from morgan_fingerprint import MorganFingerprint
+from t1_metrics import ranking_metrics, selection_score, summarise
 
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
@@ -71,29 +72,34 @@ MODEL_COLORS = {
 }
 
 
-def load_split(fold: int, name: str) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
-    frame = pd.read_csv(DATA_DIR / f"fold{fold}" / f"{name}.csv")
-    label_cols = [c for c in frame.columns if c not in ("CID", "SMILES")]
-    labels = frame[label_cols].to_numpy(dtype=np.int8)
-    return frame, labels, label_cols
-
-
-def embed_unique(smiles: list[str], out_dir: Path, batch_size: int = 256) -> np.ndarray:
-    cache_path = out_dir / "chemeleon_embeddings.npz"
+def embed_unique(
+    smiles: list[str], out_dir: Path, batch_size: int = 256, *, fingerprint: str = "chemeleon"
+) -> np.ndarray:
+    if fingerprint not in FINGERPRINT_LABELS:
+        raise ValueError(f"Unknown fingerprint: {fingerprint}")
+    cache_path = out_dir / f"{fingerprint}_embeddings.npz"
+    settings = {}
+    if fingerprint == "morgan":
+        settings = dict(radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY)
     if cache_path.exists():
-        cached = np.load(cache_path, allow_pickle=False)
-        cached_smiles = cached["smiles"].astype(str)
-        if list(cached_smiles) == list(smiles):
-            print(f"Loaded cached embeddings {cached['X'].shape} from {cache_path}")
-            return cached["X"]
+        with np.load(cache_path, allow_pickle=False) as cached:
+            if np.array_equal(cached["smiles"], smiles) and all(
+                key in cached and cached[key].item() == value for key, value in settings.items()
+            ):
+                matrix = cached["X"]
+                print(f"Loaded cached embeddings {matrix.shape} from {cache_path}")
+                return matrix
 
-    device = "cpu"
-    if torch.backends.mps.is_available():
-        device = "mps"
-    elif torch.cuda.is_available():
-        device = "cuda"
-    print(f"Loading CheMeleon fingerprint model on {device}")
-    fingerprinter = CheMeleonFingerprint(device=device)
+    if fingerprint == "morgan":
+        fingerprinter = MorganFingerprint(**settings)
+    else:
+        device = "cpu"
+        if torch.backends.mps.is_available():
+            device = "mps"
+        elif torch.cuda.is_available():
+            device = "cuda"
+        print(f"Loading CheMeleon fingerprint model on {device}")
+        fingerprinter = CheMeleonFingerprint(device=device)
 
     chunks = []
     n = len(smiles)
@@ -105,7 +111,7 @@ def embed_unique(smiles: list[str], out_dir: Path, batch_size: int = 256) -> np.
         print(f"  embedded {done}/{n}", flush=True)
     matrix = np.vstack(chunks).astype(np.float32)
     out_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(cache_path, smiles=np.array(smiles), X=matrix)
+    np.savez_compressed(cache_path, smiles=np.array(smiles), X=matrix, **settings)
     print(f"Embeddings {matrix.shape} saved in {time.perf_counter() - started:.1f}s")
     return matrix
 
@@ -119,20 +125,13 @@ def scores_for(model, x: np.ndarray) -> np.ndarray:
     return np.asarray(probabilities)
 
 
-def ranking_metrics(y_true: np.ndarray, y_score: np.ndarray) -> tuple[float, float, np.ndarray]:
-    lrap = float(label_ranking_average_precision_score(y_true, y_score))
-    per_label = np.full(y_true.shape[1], np.nan, dtype=np.float64)
-    for j in range(y_true.shape[1]):
-        if y_true[:, j].sum() > 0:
-            per_label[j] = average_precision_score(y_true[:, j], y_score[:, j])
-    return lrap, float(np.nanmean(per_label)), per_label
-
-
-def selection_score(lrap: float, macro_ap: float) -> float:
-    return 0.5 * (lrap + macro_ap)
-
-
 def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict], dict]:
+    # Weighted loss (already included in logreg. and grad. boosting).
+    # pos_counts = y_train.sum(axis=0)
+    # neg_counts = len(y_train) - pos_counts
+
+    # pos_weight = neg_counts / np.maximum(pos_counts, 1)
+
     searches = {
         "logistic_regression": logistic_grid(),
         "gradient_boosting": boosting_grid(),
@@ -375,28 +374,23 @@ def results_dir(fingerprint: str) -> Path:
     raise ValueError(f"Unknown fingerprint: {fingerprint}")
 
 
-def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
-    out_dir = results_dir(fingerprint) / f"fold{fold}"
+def run_fold(
+    fold: int, fingerprint: str = "chemeleon", *, output_root: Path | None = None
+) -> pd.DataFrame:
+    out_dir = (output_root or results_dir(fingerprint)) / f"fold{fold}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    splits = {}
-    label_cols = None
-    frames = []
-    for name in ("train", "valid", "test"):
-        frame, labels, cols = load_split(fold, name)
-        if label_cols is not None and cols != label_cols:
-            raise ValueError(f"fold{fold} {name}: label names/order differ from train")
-        label_cols = cols
-        splits[name] = {"frame": frame, "y": labels}
-        frames.append(frame)
+    frames, targets, label_cols = load_fold(DATA_DIR, fold)
+    for name, frame in frames.items():
+        labels = targets[name]
         print(f"fold{fold} {name}: {len(frame)} molecules, {labels.shape[1]} labels, {int(labels.sum())} positives")
 
-    missing = [s for frame in frames for s in frame["SMILES"] if not isinstance(s, str) or not s]
+    missing = [s for frame in frames.values() for s in frame["SMILES"] if not isinstance(s, str) or not s]
     if missing:
         raise SystemExit(f"{len(missing)} rows have an empty SMILES string")
 
     all_smiles = []
     seen = set()
-    for frame in frames:
+    for frame in frames.values():
         for smiles in frame["SMILES"]:
             if smiles not in seen:
                 seen.add(smiles)
@@ -404,29 +398,23 @@ def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
     invalid = [smiles for smiles in all_smiles if Chem.MolFromSmiles(smiles) is None]
     if invalid:
         raise SystemExit(f"{len(invalid)} SMILES could not be parsed. First: {invalid[:5]}")
-    if fingerprint == "morgan":
-        fingerprinter = MorganFingerprint(
-            radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY
-        )
-        matrix = fingerprinter(all_smiles)
-    else:
-        matrix = embed_unique(all_smiles, out_dir)
+    matrix = embed_unique(all_smiles, out_dir, fingerprint=fingerprint)
     index = {smiles: i for i, smiles in enumerate(all_smiles)}
     features = {
-        name: matrix[[index[s] for s in splits[name]["frame"]["SMILES"]]]
-        for name in splits
+        name: matrix[[index[s] for s in frame["SMILES"]]]
+        for name, frame in frames.items()
     }
 
-    prevalence = splits["train"]["y"].mean(axis=0).astype(np.float64)
+    prevalence = targets["train"].mean(axis=0).astype(np.float64)
     dead = [label_cols[j] for j, rate in enumerate(prevalence) if rate == 0 or rate == 1]
     if dead:
         raise SystemExit(f"Train labels with no variation: {dead}")
 
     best_models, search_rows, best_params = fit_candidates(
         features["train"],
-        splits["train"]["y"],
+        targets["train"],
         features["valid"],
-        splits["valid"]["y"],
+        targets["valid"],
     )
     best_models["label_frequency"] = prevalence
     best_params["label_frequency"] = {"rule": "training positive rate of each label"}
@@ -436,9 +424,9 @@ def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
         {
             "label": label_cols,
             "train_prevalence": prevalence,
-            "train_positives": splits["train"]["y"].sum(axis=0),
-            "valid_positives": splits["valid"]["y"].sum(axis=0),
-            "test_positives": splits["test"]["y"].sum(axis=0),
+            "train_positives": targets["train"].sum(axis=0),
+            "valid_positives": targets["valid"].sum(axis=0),
+            "test_positives": targets["test"].sum(axis=0),
         }
     )
     score_store = {}
@@ -446,7 +434,7 @@ def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
         model = best_models[name]
         for split in ("valid", "test"):
             y_score = scores_for(model, features[split])
-            lrap, macro_ap, aps = ranking_metrics(splits[split]["y"], y_score)
+            lrap, macro_ap, aps = ranking_metrics(targets[split], y_score)
             metric_rows.append(
                 {
                     "fold": fold,
@@ -471,7 +459,8 @@ def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
     np.savez_compressed(
         out_dir / "test_scores.npz",
         labels=np.array(label_cols),
-        y_true=splits["test"]["y"],
+        cids=frames["test"]["CID"].to_numpy(),
+        y_true=targets["test"],
         **{f"score_{name}": score_store[name] for name in MODEL_ORDER},
     )
     title = f"T1 fold {fold} — {FINGERPRINT_LABELS[fingerprint]}"
@@ -479,6 +468,19 @@ def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
     print(f"\nWrote metrics and figures to {out_dir}")
 
     return summary
+
+
+def run_folds(folds: list[int], fingerprint: str, out_dir: Path) -> None:
+    if not folds:
+        raise ValueError(f"No folds selected in {DATA_DIR}")
+    warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
+    print(f"Running {FINGERPRINT_LABELS[fingerprint]} on folds: {folds}", flush=True)
+    all_metrics = [run_fold(fold, fingerprint, output_root=out_dir) for fold in folds]
+    combined = pd.concat(all_metrics, ignore_index=True)
+    combined.to_csv(out_dir / "all_fold_metrics.csv", index=False)
+    summary = summarise(combined)
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    print("\nAcross-fold results:\n" + summary.to_string(index=False))
 
 
 def main() -> None:
@@ -500,21 +502,7 @@ def main() -> None:
         FOLDS if args.n_folds is None else FOLDS[:args.n_folds]
     )
 
-    warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
-    out_dir = results_dir(args.fingerprint)
-    print(f"Running {FINGERPRINT_LABELS[args.fingerprint]} on folds: {selected_folds}", flush=True)
-    all_metrics = [run_fold(fold, args.fingerprint) for fold in selected_folds]
-    combined = pd.concat(all_metrics, ignore_index=True)
-    combined.to_csv(out_dir / "all_fold_metrics.csv", index=False)
-    summary = combined.groupby(["fingerprint", "model", "split"], sort=False).agg(
-        folds=("fold", "count"),
-        lrap_mean=("lrap", "mean"),
-        lrap_std=("lrap", "std"),
-        map_mean=("map", "mean"),
-        map_std=("map", "std"),
-    ).reset_index()
-    summary.to_csv(out_dir / "summary.csv", index=False)
-    print("\nAcross-fold results:\n" + summary.to_string(index=False))
+    run_folds(selected_folds, args.fingerprint, results_dir(args.fingerprint))
 
 
 if __name__ == "__main__":
