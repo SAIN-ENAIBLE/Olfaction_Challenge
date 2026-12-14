@@ -1,6 +1,6 @@
-"""T1 fold-0 baseline: CheMeleon SMILES embeddings and three classifiers.
+"""T1 baseline with CheMeleon embeddings or Morgan fingerprints.
 
-Train on data/T1_odor_labels/fold0/train.csv, choose hyperparameters on
+Train on data/T1_odor_labels, choose hyperparameters on
 valid.csv, and report LRAP and macro mAP on test.csv.
 
 The three trained models are logistic regression, histogram gradient boosting,
@@ -15,6 +15,7 @@ import sys
 import time
 import warnings
 from pathlib import Path
+import argparse
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -34,11 +35,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from chemeleon_fingerprint import CheMeleonFingerprint  # noqa: E402
+from morgan_fingerprint import MorganFingerprint
 
-DATA_DIR = ROOT / "data" / "T1_odor_labels" / "fold0"
-OUT_DIR = ROOT / "results" / "t1_fold0"
-FIG_DIR = OUT_DIR / "figures"
+
+DATA_DIR = ROOT / "data" / "T1_odor_labels"
+OUT_DIR = ROOT / "results"
+FINGERPRINT_LABELS = {"chemeleon": "CheMeleon embeddings", "morgan": "Morgan fingerprints"}
 SEED = 0
+
+# Detecting each fold automatically
+FOLDS = sorted(int(path.name[4:]) for path in DATA_DIR.glob("fold*") if path.is_dir() and path.name[4:].isdigit())
+
+# Morgan Fingerprint configuration
+RADIUS = 2
+MORGAN_BITS = 2048
+MORGAN_CHIRALITY = True
 
 MODEL_ORDER = [
     "label_frequency",
@@ -60,15 +71,15 @@ MODEL_COLORS = {
 }
 
 
-def load_split(name: str) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
-    frame = pd.read_csv(DATA_DIR / f"{name}.csv")
+def load_split(fold: int, name: str) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
+    frame = pd.read_csv(DATA_DIR / f"fold{fold}" / f"{name}.csv")
     label_cols = [c for c in frame.columns if c not in ("CID", "SMILES")]
     labels = frame[label_cols].to_numpy(dtype=np.int8)
     return frame, labels, label_cols
 
 
-def embed_unique(smiles: list[str], batch_size: int = 256) -> np.ndarray:
-    cache_path = OUT_DIR / "chemeleon_embeddings.npz"
+def embed_unique(smiles: list[str], out_dir: Path, batch_size: int = 256) -> np.ndarray:
+    cache_path = out_dir / "chemeleon_embeddings.npz"
     if cache_path.exists():
         cached = np.load(cache_path, allow_pickle=False)
         cached_smiles = cached["smiles"].astype(str)
@@ -93,7 +104,7 @@ def embed_unique(smiles: list[str], batch_size: int = 256) -> np.ndarray:
         done = min(start + batch_size, n)
         print(f"  embedded {done}/{n}", flush=True)
     matrix = np.vstack(chunks).astype(np.float32)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(cache_path, smiles=np.array(smiles), X=matrix)
     print(f"Embeddings {matrix.shape} saved in {time.perf_counter() - started:.1f}s")
     return matrix
@@ -236,7 +247,7 @@ def mlp_grid() -> list[dict]:
                     early_stopping=True,
                     validation_fraction=0.15,
                     n_iter_no_change=8,
-                    random_state=SEED,
+                    random_state=SEED
                 )
                 return Pipeline(
                     [
@@ -249,8 +260,10 @@ def mlp_grid() -> list[dict]:
     return grid
 
 
-def save_figures(summary: pd.DataFrame, per_label: pd.DataFrame) -> None:
-    FIG_DIR.mkdir(parents=True, exist_ok=True)
+def save_figures(
+    summary: pd.DataFrame, per_label: pd.DataFrame, fig_dir: Path, title: str
+) -> None:
+    fig_dir.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update(
         {
             "font.size": 11,
@@ -262,12 +275,12 @@ def save_figures(summary: pd.DataFrame, per_label: pd.DataFrame) -> None:
             "axes.facecolor": "white",
         }
     )
-    plot_metric_bars(summary)
-    plot_per_label(per_label)
-    plot_ap_against_prevalence(per_label)
+    plot_metric_bars(summary, fig_dir, title)
+    plot_per_label(per_label, fig_dir)
+    plot_ap_against_prevalence(per_label, fig_dir)
 
 
-def plot_metric_bars(summary: pd.DataFrame) -> None:
+def plot_metric_bars(summary: pd.DataFrame, fig_dir: Path, title: str) -> None:
     test = summary[summary["split"] == "test"].set_index("model").loc[MODEL_ORDER]
     valid = summary[summary["split"] == "valid"].set_index("model").loc[MODEL_ORDER]
     labels = [MODEL_LABELS[name] for name in MODEL_ORDER]
@@ -301,13 +314,13 @@ def plot_metric_bars(summary: pd.DataFrame) -> None:
                 va="bottom",
                 fontsize=8,
             )
-    fig.suptitle("T1 fold 0 — CheMeleon embeddings", fontsize=13)
+    fig.suptitle(title, fontsize=13)
     fig.tight_layout()
-    fig.savefig(FIG_DIR / "metric_comparison.png", dpi=160)
+    fig.savefig(fig_dir / "metric_comparison.png", dpi=160)
     plt.close(fig)
 
 
-def plot_per_label(per_label: pd.DataFrame) -> None:
+def plot_per_label(per_label: pd.DataFrame, fig_dir: Path) -> None:
     trained = ["logistic_regression", "gradient_boosting", "mlp"]
     ordered = per_label.sort_values("train_prevalence", ascending=True)
     values = ordered[[f"test_ap_{name}" for name in trained]].to_numpy()
@@ -318,11 +331,11 @@ def plot_per_label(per_label: pd.DataFrame) -> None:
     ax.set_title("Test average precision by odor label\n(sorted by training prevalence)")
     fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04, label="Average precision")
     fig.tight_layout()
-    fig.savefig(FIG_DIR / "per_label_ap.png", dpi=160)
+    fig.savefig(fig_dir / "per_label_ap.png", dpi=160)
     plt.close(fig)
 
 
-def plot_ap_against_prevalence(per_label: pd.DataFrame) -> None:
+def plot_ap_against_prevalence(per_label: pd.DataFrame, fig_dir: Path) -> None:
     trained = ["logistic_regression", "gradient_boosting", "mlp"]
     fig, ax = plt.subplots(figsize=(7.4, 5.2))
     ax.scatter(
@@ -350,22 +363,32 @@ def plot_ap_against_prevalence(per_label: pd.DataFrame) -> None:
     ax.set_title("Test average precision by label frequency")
     ax.legend(frameon=False)
     fig.tight_layout()
-    fig.savefig(FIG_DIR / "ap_vs_prevalence.png", dpi=160)
+    fig.savefig(fig_dir / "ap_vs_prevalence.png", dpi=160)
     plt.close(fig)
 
 
-def main() -> None:
-    warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+def results_dir(fingerprint: str) -> Path:
+    if fingerprint == "chemeleon":
+        return OUT_DIR / "t1_chemeleon"
+    if fingerprint == "morgan":
+        return OUT_DIR / "t1_baseline_morgan"
+    raise ValueError(f"Unknown fingerprint: {fingerprint}")
+
+
+def run_fold(fold: int, fingerprint: str = "chemeleon") -> pd.DataFrame:
+    out_dir = results_dir(fingerprint) / f"fold{fold}"
+    out_dir.mkdir(parents=True, exist_ok=True)
     splits = {}
     label_cols = None
     frames = []
     for name in ("train", "valid", "test"):
-        frame, labels, cols = load_split(name)
+        frame, labels, cols = load_split(fold, name)
+        if label_cols is not None and cols != label_cols:
+            raise ValueError(f"fold{fold} {name}: label names/order differ from train")
         label_cols = cols
         splits[name] = {"frame": frame, "y": labels}
         frames.append(frame)
-        print(f"{name}: {len(frame)} molecules, {labels.shape[1]} labels, {int(labels.sum())} positives")
+        print(f"fold{fold} {name}: {len(frame)} molecules, {labels.shape[1]} labels, {int(labels.sum())} positives")
 
     missing = [s for frame in frames for s in frame["SMILES"] if not isinstance(s, str) or not s]
     if missing:
@@ -381,7 +404,13 @@ def main() -> None:
     invalid = [smiles for smiles in all_smiles if Chem.MolFromSmiles(smiles) is None]
     if invalid:
         raise SystemExit(f"{len(invalid)} SMILES could not be parsed. First: {invalid[:5]}")
-    matrix = embed_unique(all_smiles)
+    if fingerprint == "morgan":
+        fingerprinter = MorganFingerprint(
+            radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY
+        )
+        matrix = fingerprinter(all_smiles)
+    else:
+        matrix = embed_unique(all_smiles, out_dir)
     index = {smiles: i for i, smiles in enumerate(all_smiles)}
     features = {
         name: matrix[[index[s] for s in splits[name]["frame"]["SMILES"]]]
@@ -420,6 +449,8 @@ def main() -> None:
             lrap, macro_ap, aps = ranking_metrics(splits[split]["y"], y_score)
             metric_rows.append(
                 {
+                    "fold": fold,
+                    "fingerprint": fingerprint,
                     "model": name,
                     "split": split,
                     "lrap": lrap,
@@ -430,21 +461,60 @@ def main() -> None:
             per_label[f"{split}_ap_{name}"] = aps
             if split == "test":
                 score_store[name] = y_score
-            print(f"{MODEL_LABELS[name]:<24} {split:<5}  LRAP={lrap:.4f}  mAP={macro_ap:.4f}")
+            print(f"fold{fold} {MODEL_LABELS[name]:<24} {split:<5}  LRAP={lrap:.4f}  mAP={macro_ap:.4f}")
 
     summary = pd.DataFrame(metric_rows)
-    summary.to_csv(OUT_DIR / "metrics.csv", index=False)
-    pd.DataFrame(search_rows).to_csv(OUT_DIR / "hyperparameter_search.csv", index=False)
-    per_label.to_csv(OUT_DIR / "per_label_ap.csv", index=False)
-    (OUT_DIR / "best_params.json").write_text(json.dumps(best_params, indent=2))
+    summary.to_csv(out_dir / "metrics.csv", index=False)
+    pd.DataFrame(search_rows).to_csv(out_dir / "hyperparameter_search.csv", index=False)
+    per_label.to_csv(out_dir / "per_label_ap.csv", index=False)
+    (out_dir / "best_params.json").write_text(json.dumps(best_params, indent=2))
     np.savez_compressed(
-        OUT_DIR / "test_scores.npz",
+        out_dir / "test_scores.npz",
         labels=np.array(label_cols),
         y_true=splits["test"]["y"],
         **{f"score_{name}": score_store[name] for name in MODEL_ORDER},
     )
-    save_figures(summary, per_label)
-    print(f"\nWrote metrics and figures to {OUT_DIR}")
+    title = f"T1 fold {fold} — {FINGERPRINT_LABELS[fingerprint]}"
+    save_figures(summary, per_label, out_dir / "figures", title)
+    print(f"\nWrote metrics and figures to {out_dir}")
+
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--n-folds", type=int, default=None,
+                        help="Number of folds to run (default: all available folds).")
+    parser.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS), default="chemeleon",
+                        help="Choice of fingerprint to run over each fold (default: chemeleon).")
+    args = parser.parse_args()
+
+    if not FOLDS:
+        parser.error(f"No fold directories found in {DATA_DIR}.")
+
+    if args.n_folds is not None:
+        if not 1 <= args.n_folds <= len(FOLDS):
+            parser.error(f"--n-folds must be in the range [1, {len(FOLDS)}]")
+
+    selected_folds = (
+        FOLDS if args.n_folds is None else FOLDS[:args.n_folds]
+    )
+
+    warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
+    out_dir = results_dir(args.fingerprint)
+    print(f"Running {FINGERPRINT_LABELS[args.fingerprint]} on folds: {selected_folds}", flush=True)
+    all_metrics = [run_fold(fold, args.fingerprint) for fold in selected_folds]
+    combined = pd.concat(all_metrics, ignore_index=True)
+    combined.to_csv(out_dir / "all_fold_metrics.csv", index=False)
+    summary = combined.groupby(["fingerprint", "model", "split"], sort=False).agg(
+        folds=("fold", "count"),
+        lrap_mean=("lrap", "mean"),
+        lrap_std=("lrap", "std"),
+        map_mean=("map", "mean"),
+        map_std=("map", "std"),
+    ).reset_index()
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    print("\nAcross-fold results:\n" + summary.to_string(index=False))
 
 
 if __name__ == "__main__":

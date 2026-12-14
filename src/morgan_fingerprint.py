@@ -4,6 +4,7 @@ morgan_fingerprint.py
 Morgan Fingerprint implementation using RDKit to instantiate embeddings based on SMILES 
 found in the dataset.
 """
+
 from rdkit.Chem import Mol, MolFromSmiles, rdFingerprintGenerator
 import numpy as np
 
