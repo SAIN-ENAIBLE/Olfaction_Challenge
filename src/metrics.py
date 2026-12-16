@@ -2,7 +2,10 @@
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score, label_ranking_average_precision_score
+from sklearn.metrics import (
+    average_precision_score,
+    label_ranking_average_precision_score,
+)
 
 
 def ranking_metrics(y_true: np.ndarray, y_score: np.ndarray) -> tuple[float, float, np.ndarray]:
