@@ -1,4 +1,4 @@
-"""T1 baseline with CheMeleon embeddings or Morgan fingerprints.
+"""T1 baseline with CheMeleon, Morgan, or OpenPOM features.
 
 Train on data/T1_odor_labels, choose hyperparameters on
 valid.csv, and report LRAP and macro mAP on test.csv.
@@ -10,18 +10,22 @@ them as the task's sanity-check reference.
 
 from __future__ import annotations
 
+import argparse
 import json
-import sys
+import os
 import time
 import warnings
+from contextlib import nullcontext
+from functools import cache
+from hashlib import sha256
 from pathlib import Path
-import argparse
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.patches import Patch
 import torch
+from joblib import parallel_config
+from matplotlib.patches import Patch
 from rdkit import Chem
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
@@ -31,17 +35,29 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
 
-from chemeleon_fingerprint import CheMeleonFingerprint  # noqa: E402
-from load_data import load_fold
-from morgan_fingerprint import MorganFingerprint
-from t1_metrics import ranking_metrics, selection_score, summarise
+if __package__:
+    from .embeddings import OpenPOM
+    from .load_data import load_fold
+    from .metrics import ranking_metrics, selection_score, summarise
+    from .morgan_fingerprint import MorganFingerprint
+else:
+    from embeddings import OpenPOM
+    from load_data import load_fold
+    from metrics import ranking_metrics, selection_score, summarise
+    from morgan_fingerprint import MorganFingerprint
 
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results"
-FINGERPRINT_LABELS = {"chemeleon": "CheMeleon embeddings", "morgan": "Morgan fingerprints"}
+OPENPOM_CACHE_DIR = ROOT / ".cache" / "openpom"
+DEFAULT_OPENPOM_CHECKPOINT = OPENPOM_CACHE_DIR / "checkpoint2.pt"
+DEFAULT_OPENPOM_TRAINING_CSV = OPENPOM_CACHE_DIR / "training.csv"
+FINGERPRINT_LABELS = {
+    "chemeleon": "CheMeleon embeddings",
+    "morgan": "Morgan fingerprints",
+    "openpom": "OpenPOM embeddings",
+}
 SEED = 0
 
 # Detecting each fold automatically
@@ -73,14 +89,23 @@ MODEL_COLORS = {
 
 
 def embed_unique(
-    smiles: list[str], out_dir: Path, batch_size: int = 256, *, fingerprint: str = "chemeleon"
+    smiles: list[str],
+    out_dir: Path,
+    batch_size: int = 256,
+    *,
+    fingerprint: str = "chemeleon",
+    openpom_checkpoint: Path | None = None,
 ) -> np.ndarray:
     if fingerprint not in FINGERPRINT_LABELS:
         raise ValueError(f"Unknown fingerprint: {fingerprint}")
     cache_path = out_dir / f"{fingerprint}_embeddings.npz"
-    settings = {}
+    settings: dict[str, int | bool | str] = {}
     if fingerprint == "morgan":
         settings = dict(radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY)
+    elif fingerprint == "openpom":
+        if openpom_checkpoint is None:
+            raise ValueError("OpenPOM requires a trained checkpoint")
+        settings["checkpoint_sha256"] = sha256(openpom_checkpoint.read_bytes()).hexdigest()
     if cache_path.exists():
         with np.load(cache_path, allow_pickle=False) as cached:
             if np.array_equal(cached["smiles"], smiles) and all(
@@ -92,7 +117,16 @@ def embed_unique(
 
     if fingerprint == "morgan":
         fingerprinter = MorganFingerprint(**settings)
+    elif fingerprint == "openpom":
+        os.environ.setdefault("DGLBACKEND", "pytorch")
+        print(f"Loading OpenPOM on CPU from {openpom_checkpoint}", flush=True)
+        fingerprinter = OpenPOM(openpom_checkpoint)
     else:
+        if __package__:
+            from .chemeleon_fingerprint import CheMeleonFingerprint
+        else:
+            from chemeleon_fingerprint import CheMeleonFingerprint
+
         device = "cpu"
         if torch.backends.mps.is_available():
             device = "mps"
@@ -292,7 +326,7 @@ def plot_metric_bars(summary: pd.DataFrame, fig_dir: Path, title: str) -> None:
         Patch(facecolor="#4C4C4C", edgecolor="black", linewidth=0.4, label="Test"),
     ]
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.8), sharey=True)
-    for ax, metric, title in (
+    for ax, metric, metric_title in (
         (axes[0], "lrap", "LRAP"),
         (axes[1], "map", "Macro mAP"),
     ):
@@ -302,7 +336,7 @@ def plot_metric_bars(summary: pd.DataFrame, fig_dir: Path, title: str) -> None:
         bars = ax.bar(x + width / 2, test_vals, width, color=colors, edgecolor="black", linewidth=0.4)
         ax.set_xticks(x, labels, rotation=18, ha="right")
         ax.set_ylim(0, 1.08)
-        ax.set_title(title)
+        ax.set_title(metric_title)
         ax.legend(handles=legend_handles, frameon=False, loc="upper right")
         for bar, value in zip(bars, test_vals):
             ax.text(
@@ -371,11 +405,14 @@ def results_dir(fingerprint: str) -> Path:
         return OUT_DIR / "t1_chemeleon"
     if fingerprint == "morgan":
         return OUT_DIR / "t1_baseline_morgan"
+    if fingerprint == "openpom":
+        return OUT_DIR / "t1_openpom"
     raise ValueError(f"Unknown fingerprint: {fingerprint}")
 
 
 def run_fold(
-    fold: int, fingerprint: str = "chemeleon", *, output_root: Path | None = None
+    fold: int, fingerprint: str = "chemeleon", *, output_root: Path | None = None,
+    openpom_checkpoint: Path | None = None,
 ) -> pd.DataFrame:
     out_dir = (output_root or results_dir(fingerprint)) / f"fold{fold}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -398,7 +435,9 @@ def run_fold(
     invalid = [smiles for smiles in all_smiles if Chem.MolFromSmiles(smiles) is None]
     if invalid:
         raise SystemExit(f"{len(invalid)} SMILES could not be parsed. First: {invalid[:5]}")
-    matrix = embed_unique(all_smiles, out_dir, fingerprint=fingerprint)
+    matrix = embed_unique(
+        all_smiles, out_dir, fingerprint=fingerprint, openpom_checkpoint=openpom_checkpoint
+    )
     index = {smiles: i for i, smiles in enumerate(all_smiles)}
     features = {
         name: matrix[[index[s] for s in frame["SMILES"]]]
@@ -410,12 +449,15 @@ def run_fold(
     if dead:
         raise SystemExit(f"Train labels with no variation: {dead}")
 
-    best_models, search_rows, best_params = fit_candidates(
-        features["train"],
-        targets["train"],
-        features["valid"],
-        targets["valid"],
-    )
+    # Keep OpenPOM's Torch and DGL runtime out of separate joblib workers.
+    backend = parallel_config(backend="threading") if fingerprint == "openpom" else nullcontext()
+    with backend:
+        best_models, search_rows, best_params = fit_candidates(
+            features["train"],
+            targets["train"],
+            features["valid"],
+            targets["valid"],
+        )
     best_models["label_frequency"] = prevalence
     best_params["label_frequency"] = {"rule": "training positive rate of each label"}
 
@@ -470,12 +512,61 @@ def run_fold(
     return summary
 
 
-def run_folds(folds: list[int], fingerprint: str, out_dir: Path) -> None:
+def audit_openpom_overlap(folds: list[int], training_csv: Path) -> pd.DataFrame:
+    """Count exact structural matches, disregarding stereochemistry."""
+    training = pd.read_csv(training_csv)
+    column = next((name for name in ("nonStereoSMILES", "SMILES", "smiles") if name in training), None)
+    if column is None:
+        raise ValueError(f"{training_csv}: no SMILES column found")
+
+    @cache
+    def canonical(smiles: str) -> str:
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if mol is None or mol.GetNumAtoms() == 0:
+            raise ValueError(f"Cannot audit invalid SMILES: {smiles!r}")
+        Chem.RemoveStereochemistry(mol)
+        return Chem.MolToSmiles(mol)
+
+    known = {canonical(smiles) for smiles in training[column]}
+    if not known:
+        raise ValueError(f"{training_csv}: no molecules to audit")
+    rows = []
+    for fold in folds:
+        for split in ("train", "valid", "test"):
+            smiles = pd.read_csv(DATA_DIR / f"fold{fold}" / f"{split}.csv", usecols=["SMILES"])["SMILES"]
+            overlap = sum(canonical(s) in known for s in smiles)
+            rows.append({"fold": fold, "split": split, "molecules": len(smiles), "overlap": overlap})
+    return pd.DataFrame(rows)
+
+
+def run_folds(
+    folds: list[int], fingerprint: str, out_dir: Path, *, openpom_checkpoint: Path | None = None,
+    openpom_training_csv: Path | None = None,
+) -> None:
     if not folds:
         raise ValueError(f"No folds selected in {DATA_DIR}")
+    if fingerprint == "openpom":
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if openpom_training_csv is None:
+            print("OpenPOM checkpoint training overlap was not checked.", flush=True)
+            audit = pd.DataFrame(
+                {"fold": fold, "split": split, "molecules": None, "overlap": None}
+                for fold in folds for split in ("train", "valid", "test")
+            )
+        else:
+            audit = audit_openpom_overlap(folds, openpom_training_csv)
+            print(audit.to_string(index=False), flush=True)
+            if audit.loc[audit["split"].isin(["valid", "test"]), "overlap"].any():
+                print("The OpenPOM reference data overlaps held-out molecules. Scores are exploratory.", flush=True)
+        audit["reference_csv"] = str(openpom_training_csv) if openpom_training_csv is not None else None
+        audit["checkpoint"] = str(openpom_checkpoint)
+        audit.to_csv(out_dir / "pretraining_overlap.csv", index=False)
     warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
     print(f"Running {FINGERPRINT_LABELS[fingerprint]} on folds: {folds}", flush=True)
-    all_metrics = [run_fold(fold, fingerprint, output_root=out_dir) for fold in folds]
+    all_metrics = [
+        run_fold(fold, fingerprint, output_root=out_dir, openpom_checkpoint=openpom_checkpoint)
+        for fold in folds
+    ]
     combined = pd.concat(all_metrics, ignore_index=True)
     combined.to_csv(out_dir / "all_fold_metrics.csv", index=False)
     summary = summarise(combined)
@@ -489,10 +580,27 @@ def main() -> None:
                         help="Number of folds to run (default: all available folds).")
     parser.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS), default="chemeleon",
                         help="Choice of fingerprint to run over each fold (default: chemeleon).")
+    parser.add_argument("--openpom-checkpoint", type=Path, help="OpenPOM checkpoint (default: .cache/openpom/checkpoint2.pt)")
+    parser.add_argument("--openpom-training-csv", type=Path,
+                        help="Overlap audit CSV (default for the cached checkpoint: .cache/openpom/training.csv)")
     args = parser.parse_args()
 
     if not FOLDS:
         parser.error(f"No fold directories found in {DATA_DIR}.")
+    if args.fingerprint == "openpom":
+        args.openpom_checkpoint = args.openpom_checkpoint or DEFAULT_OPENPOM_CHECKPOINT
+        if not args.openpom_checkpoint.is_file():
+            parser.error(f"OpenPOM checkpoint not found at {args.openpom_checkpoint}. Use --openpom-checkpoint to provide one.")
+        if (
+            args.openpom_training_csv is None
+            and args.openpom_checkpoint.resolve() == DEFAULT_OPENPOM_CHECKPOINT.resolve()
+            and DEFAULT_OPENPOM_TRAINING_CSV.is_file()
+        ):
+            args.openpom_training_csv = DEFAULT_OPENPOM_TRAINING_CSV
+        if args.openpom_training_csv is not None and not args.openpom_training_csv.is_file():
+            parser.error("--openpom-training-csv must point to an existing file")
+    elif args.openpom_checkpoint is not None or args.openpom_training_csv is not None:
+        parser.error("OpenPOM arguments require --fingerprint openpom")
 
     if args.n_folds is not None:
         if not 1 <= args.n_folds <= len(FOLDS):
@@ -502,7 +610,10 @@ def main() -> None:
         FOLDS if args.n_folds is None else FOLDS[:args.n_folds]
     )
 
-    run_folds(selected_folds, args.fingerprint, results_dir(args.fingerprint))
+    run_folds(
+        selected_folds, args.fingerprint, results_dir(args.fingerprint),
+        openpom_checkpoint=args.openpom_checkpoint, openpom_training_csv=args.openpom_training_csv,
+    )
 
 
 if __name__ == "__main__":
