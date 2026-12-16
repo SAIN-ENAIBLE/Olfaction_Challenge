@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -21,22 +22,19 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from torch.nn import functional as F
 
-if __package__:
-    from .chemeleon_fingerprint import CheMeleonFingerprint
-    from .embeddings import MoleculeDescriptor
-    from .load_data import load_split as load_odor_split
-    from .morgan_fingerprint import MorganFingerprint
-else:
-    from chemeleon_fingerprint import CheMeleonFingerprint
-    from embeddings import MoleculeDescriptor
-    from load_data import load_split as load_odor_split
-    from morgan_fingerprint import MorganFingerprint
-
-
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from src.chemeleon_fingerprint import CheMeleonFingerprint
+from src.embeddings import MoleculeDescriptor
+from src.load_data import load_split as load_odor_split
+from src.morgan_fingerprint import MorganFingerprint
+from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+
 DATA_DIR = ROOT / "data" / "T2_odor_profile"
 OUT_DIR = ROOT / "results"
-FINGERPRINTS = {"morgan": MorganFingerprint, "chemeleon": CheMeleonFingerprint}
+FINGERPRINTS = {"morgan": MorganFingerprint, "chemeleon": CheMeleonFingerprint, "rdkit": RDKitDescriptors}
 EMBEDDING_DIM = 64
 SEED = 0
 FOLDS = sorted(
@@ -155,8 +153,22 @@ def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
         if descriptors is not None and columns != descriptors:
             raise ValueError(f"fold{fold} {split}: descriptor names or order differ from train")
         descriptors = columns
-        features[split] = torch.from_numpy(fingerprinter(frame["SMILES"].tolist())).float()
+        features[split] = fingerprinter(frame["SMILES"].tolist())
         cids[split] = frame["CID"].to_numpy()
+
+    preprocessor = None
+    if fingerprint == "rdkit":
+        preprocessor = fit_rdkit_preprocessor(features["train"])
+        imputer = preprocessor.named_steps["simpleimputer"]
+        scaler = preprocessor.named_steps["standardscaler"]
+        fingerprint_config = {
+            "feature_names": list(fingerprinter.feature_names),
+            "imputation_median": imputer.statistics_.tolist(),
+            "mean": scaler.mean_.tolist(),
+            "scale": scaler.scale_.tolist(),
+        }
+        features = {split: preprocessor.transform(values) for split, values in features.items()}
+    features = {split: torch.from_numpy(values).float() for split, values in features.items()}
 
     # Reset after feature extraction so the pretrained model cannot affect initialization.
     torch.manual_seed(SEED)
@@ -208,7 +220,8 @@ def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
     (out_dir / "best_params.json").write_text(json.dumps(best_params, indent=2) + "\n")
     joblib.dump({"models": classical, "descriptors": descriptors, "target_mean": mean.numpy(),
                  "target_scale": scale.numpy(), "fingerprint": fingerprint,
-                 "fingerprint_config": fingerprint_config}, out_dir / "classical_models.joblib")
+                 "fingerprint_config": fingerprint_config, "preprocessor": preprocessor},
+                out_dir / "classical_models.joblib")
     np.savez_compressed(out_dir / "classical_predictions.npz", **classical_arrays)
     results = pd.DataFrame(rows)
     results["epoch"] = results["epoch"].astype("Int64")
@@ -220,14 +233,14 @@ def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fingerprint", type=str.lower, choices=[*FINGERPRINTS, "both"],
-                        default="both", help="Fingerprint to evaluate (default: both)")
+                        default="both", help="Features to evaluate (default: Morgan and CheMeleon)")
     parser.add_argument("--n-folds", type=int, help="Train the first N folds (default: all)")
     args = parser.parse_args()
     if not FOLDS:
         parser.error(f"No folds found in {DATA_DIR}")
     if args.n_folds is not None and not 1 <= args.n_folds <= len(FOLDS):
         parser.error(f"--n-folds must be between 1 and {len(FOLDS)}")
-    fingerprints = list(FINGERPRINTS) if args.fingerprint == "both" else [args.fingerprint]
+    fingerprints = ["morgan", "chemeleon"] if args.fingerprint == "both" else [args.fingerprint]
     runs = []
     for name in fingerprints:
         print(f"Training {name} on folds {FOLDS[:args.n_folds]}", flush=True)

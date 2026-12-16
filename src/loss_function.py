@@ -2,6 +2,8 @@
 loss_function.py
 
 Implementations of weighted binary cross-entropy (WBCE) and non-negative Positive-Unlabeled (nnPU) loss.
+
+nnPU is derived from https://arxiv.org/abs/1703.00593.
 """
 import torch
 import torch.nn.functional as F

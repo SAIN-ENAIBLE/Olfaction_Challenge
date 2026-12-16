@@ -1,4 +1,4 @@
-"""T1 baseline with CheMeleon, Morgan, or OpenPOM features.
+"""T1 baseline with CheMeleon, Morgan, RDKit, or OpenPOM features.
 
 Train on data/T1_odor_labels, choose hyperparameters on
 valid.csv, and report LRAP and macro mAP on test.csv.
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 import warnings
 from contextlib import nullcontext
@@ -26,7 +27,7 @@ import pandas as pd
 import torch
 from joblib import parallel_config
 from matplotlib.patches import Patch
-from rdkit import Chem
+from rdkit import Chem, rdBase
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.multiclass import OneVsRestClassifier
@@ -36,17 +37,14 @@ from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
 
-if __package__:
-    from .embeddings import OpenPOM
-    from .load_data import load_fold
-    from .metrics import ranking_metrics, selection_score, summarise
-    from .morgan_fingerprint import MorganFingerprint
-else:
-    from embeddings import OpenPOM
-    from load_data import load_fold
-    from metrics import ranking_metrics, selection_score, summarise
-    from morgan_fingerprint import MorganFingerprint
+if not __package__:
+    sys.path.insert(0, str(ROOT))
 
+from src.embeddings import OpenPOM
+from src.load_data import load_fold
+from src.metrics import ranking_metrics, selection_score, summarise
+from src.morgan_fingerprint import MorganFingerprint
+from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results"
@@ -56,6 +54,7 @@ DEFAULT_OPENPOM_TRAINING_CSV = OPENPOM_CACHE_DIR / "training.csv"
 FINGERPRINT_LABELS = {
     "chemeleon": "CheMeleon embeddings",
     "morgan": "Morgan fingerprints",
+    "rdkit": "RDKit descriptors",
     "openpom": "OpenPOM embeddings",
 }
 SEED = 0
@@ -102,6 +101,8 @@ def embed_unique(
     settings: dict[str, int | bool | str] = {}
     if fingerprint == "morgan":
         settings = dict(radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY)
+    elif fingerprint == "rdkit":
+        settings["rdkit_version"] = rdBase.rdkitVersion
     elif fingerprint == "openpom":
         if openpom_checkpoint is None:
             raise ValueError("OpenPOM requires a trained checkpoint")
@@ -117,15 +118,14 @@ def embed_unique(
 
     if fingerprint == "morgan":
         fingerprinter = MorganFingerprint(**settings)
+    elif fingerprint == "rdkit":
+        fingerprinter = RDKitDescriptors()
     elif fingerprint == "openpom":
         os.environ.setdefault("DGLBACKEND", "pytorch")
         print(f"Loading OpenPOM on CPU from {openpom_checkpoint}", flush=True)
         fingerprinter = OpenPOM(openpom_checkpoint)
     else:
-        if __package__:
-            from .chemeleon_fingerprint import CheMeleonFingerprint
-        else:
-            from chemeleon_fingerprint import CheMeleonFingerprint
+        from src.chemeleon_fingerprint import CheMeleonFingerprint
 
         device = "cpu"
         if torch.backends.mps.is_available():
@@ -143,7 +143,9 @@ def embed_unique(
         chunks.append(fingerprinter(batch))
         done = min(start + batch_size, n)
         print(f"  embedded {done}/{n}", flush=True)
-    matrix = np.vstack(chunks).astype(np.float32)
+    matrix = np.vstack(chunks)
+    if fingerprint != "rdkit":
+        matrix = matrix.astype(np.float32)
     out_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(cache_path, smiles=np.array(smiles), X=matrix, **settings)
     print(f"Embeddings {matrix.shape} saved in {time.perf_counter() - started:.1f}s")
@@ -405,6 +407,8 @@ def results_dir(fingerprint: str) -> Path:
         return OUT_DIR / "t1_chemeleon"
     if fingerprint == "morgan":
         return OUT_DIR / "t1_baseline_morgan"
+    if fingerprint == "rdkit":
+        return OUT_DIR / "t1_rdkit"
     if fingerprint == "openpom":
         return OUT_DIR / "t1_openpom"
     raise ValueError(f"Unknown fingerprint: {fingerprint}")
@@ -443,6 +447,9 @@ def run_fold(
         name: matrix[[index[s] for s in frame["SMILES"]]]
         for name, frame in frames.items()
     }
+    if fingerprint == "rdkit":
+        preprocessor = fit_rdkit_preprocessor(features["train"])
+        features = {split: preprocessor.transform(values) for split, values in features.items()}
 
     prevalence = targets["train"].mean(axis=0).astype(np.float64)
     dead = [label_cols[j] for j, rate in enumerate(prevalence) if rate == 0 or rate == 1]
