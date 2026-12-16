@@ -5,8 +5,9 @@ Morgan Fingerprint implementation using RDKit to instantiate embeddings based on
 found in the dataset.
 """
 
-from rdkit.Chem import Mol, MolFromSmiles, rdFingerprintGenerator
 import numpy as np
+from rdkit.Chem import Mol, MolFromSmiles, rdFingerprintGenerator
+
 
 class MorganFingerprint:
     def __init__(self, radius: int = 2, n_bits: int = 2048, include_chirality: bool = True) -> None:
