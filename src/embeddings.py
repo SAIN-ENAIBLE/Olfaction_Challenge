@@ -1,4 +1,9 @@
-"""Molecule and odor descriptor embeddings for the challenge tasks."""
+"""
+representation.py
+
+Molecule fingerprints and embeddings.
+Each of these are chosen based on https://arxiv.org/html/2611.08420, where it's found that fingerprints generally tracked graph and 3D shape similarity better than learned embeddings.
+"""
 
 from pathlib import Path
 
@@ -6,6 +11,11 @@ import numpy as np
 import torch
 from rdkit.Chem import Mol
 from torch import Tensor, nn
+
+if __package__:
+    from .rdkit_descriptors import RDKitDescriptors as RDKitDescriptors  # noqa: PLC0414
+else:
+    from rdkit_descriptors import RDKitDescriptors as RDKitDescriptors  # noqa: PLC0414
 
 
 class MoleculeDescriptor(nn.Module):
@@ -33,11 +43,6 @@ class MoleculeDescriptor(nn.Module):
     def forward(self, features: Tensor) -> Tensor:
         """Predict standardized ratings by taking pairwise dot products."""
         return self.encode_molecules(features) @ self.encode_descriptors().T
-
-
-class RDKitDescriptors:
-    def __init__(self) -> None:
-        ...
 
 
 class OpenPOM:
