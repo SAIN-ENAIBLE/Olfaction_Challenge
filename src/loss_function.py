@@ -34,7 +34,7 @@ def nnpu_loss(pool_logits: Tensor, positive_logits: Tensor, class_priors: Tensor
 
     Returns a scalar loss.
     """
-    priors = torch.as_tensor(class_priors, dtype=pool_logits.dtype)
+    priors = torch.as_tensor(class_priors, dtype=pool_logits.dtype, device=pool_logits.device)
 
     positive_risk = priors * F.softplus(-positive_logits).mean(dim=0)
     pool_as_negative = F.softplus(pool_logits).mean(dim=0)

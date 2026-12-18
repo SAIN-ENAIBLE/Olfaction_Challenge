@@ -18,13 +18,14 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
-from sklearn.linear_model import Ridge
+from sklearn.metrics import root_mean_squared_error
 
 ROOT = Path(__file__).resolve().parents[1]
 
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from src.base_models import t4_ridge_grid
 from src.morgan_fingerprint import MorganFingerprint
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 
@@ -32,7 +33,6 @@ DATA_DIR = ROOT / "data" / "T4_mixture_similarity"
 OUT_DIR = ROOT / "results" / "t4_morgan"
 SPLITS = ("train", "valid", "test")
 MIXTURE_COLUMNS = ("mixture_A_cids", "mixture_B_cids")
-RIDGE_ALPHAS = (0.1, 1.0, 10.0, 100.0)
 
 
 def load_split(fold: int, split: str) -> pd.DataFrame:
@@ -66,15 +66,11 @@ def pair_features(a: np.ndarray, b: np.ndarray, n_a: int, n_b: int) -> np.ndarra
     return np.r_[np.abs(a - b), cosine_distance, n_a + n_b, abs(n_a - n_b)]
 
 
-def rmse(targets: np.ndarray, predictions: np.ndarray) -> float:
-    return float(np.sqrt(np.mean((targets - predictions) ** 2)))
-
-
 def mixture_metrics(targets: np.ndarray, predictions: np.ndarray) -> dict[str, float]:
     correlation = np.nan
     if np.ptp(targets) > 0 and np.ptp(predictions) > 0:
         correlation = float(spearmanr(targets, predictions).statistic)
-    return {"rmse": rmse(targets, predictions), "spearman": correlation}
+    return {"rmse": root_mean_squared_error(targets, predictions), "spearman": correlation}
 
 
 def run_fold(
@@ -132,13 +128,13 @@ def run_fold(
 
     search_rows = []
     models = {}
-    for alpha in RIDGE_ALPHAS:
-        model = Ridge(alpha=alpha, solver="lsqr").fit(
-            features["train"], targets["train"]
-        )
+    for spec in t4_ridge_grid():
+        alpha = spec["params"]["alpha"]
+        model = spec["build"]()
+        model.fit(features["train"], targets["train"])
         predictions = model.predict(features["valid"]).clip(0, 1)
         search_rows.append(
-            {"alpha": alpha, "valid_rmse": rmse(targets["valid"], predictions)}
+            {"alpha": alpha, "valid_rmse": root_mean_squared_error(targets["valid"], predictions)}
         )
         models[alpha] = model
     best_params = min(search_rows, key=lambda row: row["valid_rmse"])

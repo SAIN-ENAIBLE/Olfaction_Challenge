@@ -3,9 +3,7 @@
 Train on data/T1_odor_labels, choose hyperparameters on
 valid.csv, and report LRAP and macro mAP on test.csv.
 
-The three trained models are logistic regression, histogram gradient boosting,
-and a multilayer perceptron. A label-frequency predictor is scored alongside
-them as the task's sanity-check reference.
+The trained models are logistic regression, histogram gradient boosting, random forest, and a multilayer perceptron. A label-frequency predictor is scored alongside them as the task's sanity-check reference.
 """
 
 from __future__ import annotations
@@ -28,21 +26,27 @@ import torch
 from joblib import parallel_config
 from matplotlib.patches import Patch
 from rdkit import Chem, rdBase
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.multiclass import OneVsRestClassifier
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import label_ranking_average_precision_score
 
 ROOT = Path(__file__).resolve().parents[1]
 
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from src.base_models import (
+    boosting_grid_classifier,
+    logistic_grid,
+    mlp_grid,
+    random_forest_grid_classifier,
+)
 from src.embeddings import OpenPOM
 from src.load_data import load_fold
-from src.metrics import ranking_metrics, selection_score, summarise
+from src.metrics import (
+    macro_mean_average_precision,
+    per_label_average_precision,
+    selection_score,
+    summarise,
+)
 from src.morgan_fingerprint import MorganFingerprint
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 
@@ -71,18 +75,21 @@ MODEL_ORDER = [
     "label_frequency",
     "logistic_regression",
     "gradient_boosting",
+    "random_forest",
     "mlp",
 ]
 MODEL_LABELS = {
     "label_frequency": "Label frequency",
     "logistic_regression": "Logistic regression",
     "gradient_boosting": "Gradient boosting",
+    "random_forest": "Random forest",
     "mlp": "Multilayer perceptron",
 }
 MODEL_COLORS = {
     "label_frequency": "#7F7F7F",
     "logistic_regression": "#0072B2",
     "gradient_boosting": "#E69F00",
+    "random_forest": "#CC79A7",
     "mlp": "#009E73",
 }
 
@@ -169,9 +176,10 @@ def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict]
     # pos_weight = neg_counts / np.maximum(pos_counts, 1)
 
     searches = {
-        "logistic_regression": logistic_grid(),
-        "gradient_boosting": boosting_grid(),
-        "mlp": mlp_grid(),
+        "logistic_regression": logistic_grid(seed=SEED),
+        "gradient_boosting": boosting_grid_classifier(seed=SEED),
+        "random_forest": random_forest_grid_classifier(seed=SEED),
+        "mlp": mlp_grid(seed=SEED),
     }
     best_models = {}
     best_params = {}
@@ -184,7 +192,8 @@ def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict]
             model = spec["build"]()
             model.fit(x_train, y_train)
             valid_scores = scores_for(model, x_valid)
-            lrap, macro_ap, _ = ranking_metrics(y_valid, valid_scores)
+            lrap = label_ranking_average_precision_score(y_valid, valid_scores)
+            macro_ap = macro_mean_average_precision(y_valid, valid_scores)
             key = selection_score(lrap, macro_ap)
             elapsed = time.perf_counter() - started
             row = {
@@ -206,93 +215,6 @@ def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict]
                 best_models[name] = model
                 best_params[name] = spec["params"]
     return best_models, rows, best_params
-
-
-def logistic_grid() -> list[dict]:
-    grid = []
-    for c in (1e-4, 1e-3, 1e-2, 1e-1):
-        for class_weight in (None, "balanced"):
-            params = {"C": c, "class_weight": class_weight}
-
-            def build(c=c, class_weight=class_weight):
-                estimator = LogisticRegression(
-                    C=c,
-                    class_weight=class_weight,
-                    solver="lbfgs",
-                    max_iter=400,
-                    random_state=SEED,
-                )
-                return Pipeline(
-                    [
-                        ("scaler", StandardScaler()),
-                        ("clf", OneVsRestClassifier(estimator, n_jobs=-1)),
-                    ]
-                )
-
-            grid.append({"params": params, "build": build})
-    return grid
-
-
-def boosting_grid() -> list[dict]:
-    grid = []
-    for learning_rate in (0.05, 0.1):
-        for max_depth in (3, None):
-            params = {
-                "learning_rate": learning_rate,
-                "max_depth": max_depth,
-                "min_samples_leaf": 20,
-                "l2_regularization": 0.1,
-                "class_weight": "balanced",
-            }
-
-            def build(learning_rate=learning_rate, max_depth=max_depth):
-                estimator = HistGradientBoostingClassifier(
-                    learning_rate=learning_rate,
-                    max_depth=max_depth,
-                    max_iter=200,
-                    min_samples_leaf=20,
-                    l2_regularization=0.1,
-                    class_weight="balanced",
-                    early_stopping=True,
-                    validation_fraction=0.15,
-                    n_iter_no_change=12,
-                    random_state=SEED,
-                )
-                return OneVsRestClassifier(estimator, n_jobs=-1)
-
-            grid.append({"params": params, "build": build})
-    return grid
-
-
-def mlp_grid() -> list[dict]:
-    grid = []
-    for hidden in ((256,), (512, 128)):
-        for alpha in (1e-4, 1e-3):
-            params = {"hidden_layer_sizes": list(hidden), "alpha": alpha}
-
-            def build(hidden=hidden, alpha=alpha):
-                estimator = MLPClassifier(
-                    hidden_layer_sizes=hidden,
-                    alpha=alpha,
-                    activation="relu",
-                    solver="adam",
-                    batch_size=256,
-                    learning_rate_init=1e-3,
-                    max_iter=60,
-                    early_stopping=True,
-                    validation_fraction=0.15,
-                    n_iter_no_change=8,
-                    random_state=SEED
-                )
-                return Pipeline(
-                    [
-                        ("scaler", StandardScaler()),
-                        ("clf", estimator),
-                    ]
-                )
-
-            grid.append({"params": params, "build": build})
-    return grid
 
 
 def save_figures(
@@ -356,7 +278,7 @@ def plot_metric_bars(summary: pd.DataFrame, fig_dir: Path, title: str) -> None:
 
 
 def plot_per_label(per_label: pd.DataFrame, fig_dir: Path) -> None:
-    trained = ["logistic_regression", "gradient_boosting", "mlp"]
+    trained = MODEL_ORDER[1:]
     ordered = per_label.sort_values("train_prevalence", ascending=True)
     values = ordered[[f"test_ap_{name}" for name in trained]].to_numpy()
     fig, ax = plt.subplots(figsize=(6.4, 10.5))
@@ -371,7 +293,7 @@ def plot_per_label(per_label: pd.DataFrame, fig_dir: Path) -> None:
 
 
 def plot_ap_against_prevalence(per_label: pd.DataFrame, fig_dir: Path) -> None:
-    trained = ["logistic_regression", "gradient_boosting", "mlp"]
+    trained = MODEL_ORDER[1:]
     fig, ax = plt.subplots(figsize=(7.4, 5.2))
     ax.scatter(
         per_label["train_prevalence"],
@@ -483,7 +405,9 @@ def run_fold(
         model = best_models[name]
         for split in ("valid", "test"):
             y_score = scores_for(model, features[split])
-            lrap, macro_ap, aps = ranking_metrics(targets[split], y_score)
+            lrap = label_ranking_average_precision_score(targets[split], y_score)
+            aps = per_label_average_precision(targets[split], y_score)
+            macro_ap = float(np.nanmean(aps))
             metric_rows.append(
                 {
                     "fold": fold,
