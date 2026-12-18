@@ -15,6 +15,7 @@ import pandas as pd
 import torch
 from chemprop.data import BatchMolGraph, MolGraph
 from rdkit import Chem
+from sklearn.metrics import label_ranking_average_precision_score
 from torch import nn
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,8 @@ if not __package__:
 
 from src.chemeleon_fingerprint import CheMeleonFingerprint
 from src.load_data import SPLITS, load_fold
-from src.metrics import ranking_metrics, selection_score, summarise
+from src.loss_function import nnpu_loss, weighted_bce_loss
+from src.metrics import macro_mean_average_precision, per_label_average_precision, selection_score, summarise
 from src.nn_models import OdorClassifier
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
@@ -33,6 +35,7 @@ SEED = 0
 
 # CheMeleon configs
 BATCH_SIZE = 64
+POSITIVE_SAMPLES = 8
 PATIENCE = 5
 HEAD_LR = 1e-3
 ENCODER_LR = 1e-5
@@ -85,7 +88,9 @@ def fit_candidate(
     encoder_lr: float,
     epochs: int,
     device: torch.device,
-) -> tuple[OdorClassifier, int, float, list[dict]]:
+    loss: str = "bce",
+    zero_weight: float = 0.5,
+    class_priors: list[float] | None = None) -> tuple[OdorClassifier, int, float, list[dict]]:
     torch.manual_seed(SEED)
     shuffle = torch.Generator().manual_seed(SEED)
     model = OdorClassifier(
@@ -100,6 +105,25 @@ def fit_candidate(
     optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
     criterion = nn.BCEWithLogitsLoss()
     y_train = torch.as_tensor(targets["train"], dtype=torch.float32, device=device)
+
+    if loss not in ("bce", "wbce", "nnpu"):
+        raise ValueError(f"Unknown loss {loss!r}")
+    if loss == "wbce" and not 0 < zero_weight <= 1:
+        raise ValueError("zero_weight must be in (0, 1]")
+    if loss == "nnpu":
+        n_labels = y_train.shape[1]
+        if class_priors is None or len(class_priors) != n_labels:
+            raise ValueError("nnPU requires one class prior per descriptor")
+        priors = torch.as_tensor(class_priors, dtype=y_train.dtype, device=device)
+        if priors.shape != (n_labels,) or not ((priors > 0) & (priors < 1)).all():
+            raise ValueError("Class priors must be finite probabilities in (0, 1)")
+        positive_rows = [
+            torch.from_numpy(np.flatnonzero(column)) for column in targets["train"].T
+        ]
+        if any(len(rows) == 0 for rows in positive_rows):
+            raise ValueError("nnPU requires recorded positives for every descriptor")
+        positive_rng = torch.Generator().manual_seed(SEED)
+
     best_state = None
     best_score = -np.inf
     best_epoch = 0
@@ -115,12 +139,32 @@ def fit_candidate(
             batch = BatchMolGraph([graphs["train"][i] for i in indices.tolist()])
             batch.to(device)
             optimizer.zero_grad(set_to_none=True)
-            loss = criterion(model(batch), y_train[indices.to(device)])
-            loss.backward()
+            logits = model(batch)
+            observed = y_train[indices.to(device)]
+            if loss == "bce":
+                batch_loss = criterion(logits, observed)
+            elif loss == "wbce":
+                batch_loss = weighted_bce_loss(logits, observed, zero_weight)
+            else:
+                sampled_rows = torch.stack([
+                    rows[torch.randint(len(rows), (POSITIVE_SAMPLES,), generator=positive_rng)]
+                    for rows in positive_rows
+                ], dim=1)
+                positive_batch = BatchMolGraph([
+                    graphs["train"][i] for i in sampled_rows.flatten().tolist()
+                ])
+                positive_batch.to(device)
+                # Keep the logit for the descriptor each molecule was sampled for.
+                positive_logits = model(positive_batch).reshape(
+                    POSITIVE_SAMPLES, n_labels, n_labels
+                ).diagonal(dim1=1, dim2=2)
+                batch_loss = nnpu_loss(logits, positive_logits, priors)
+            batch_loss.backward()
             optimizer.step()
 
         valid_scores = predict(model, graphs["valid"], device)
-        lrap, macro_ap, _ = ranking_metrics(targets["valid"], valid_scores)
+        lrap = label_ranking_average_precision_score(targets["valid"], valid_scores)
+        macro_ap = macro_mean_average_precision(targets["valid"], valid_scores)
         score = selection_score(lrap, macro_ap)
         history.append({"epoch": epoch, "valid_lrap": lrap, "valid_map": macro_ap,
                         "valid_score": score})
@@ -143,11 +187,19 @@ def fit_candidate(
 
 
 def run_fold(
-    fold: int, source: CheMeleonFingerprint, *, epochs: int, device: torch.device
+    fold: int, source: CheMeleonFingerprint, *, epochs: int, device: torch.device,
+    loss: str = "bce", zero_weight: float = 0.5,
+    class_priors: dict[str, float] | None = None, output_dir: Path | None = None,
 ) -> pd.DataFrame:
     frames, targets, labels = load_data(fold)
+    ordered_priors = None
+    if loss == "nnpu":
+        if class_priors is None or set(class_priors) != set(labels):
+            raise ValueError("nnPU class-prior names must match the dataset descriptors")
+        ordered_priors = [class_priors[label] for label in labels]
     graphs = prepare_graphs(frames, source)
-    out_dir = OUT_DIR / f"fold{fold}"
+    default_output = OUT_DIR if loss == "bce" else OUT_DIR.with_name(f"{OUT_DIR.name}_{loss}")
+    out_dir = (output_dir or default_output) / f"fold{fold}"
     out_dir.mkdir(parents=True, exist_ok=True)
     metric_rows, history_rows, settings, test_scores = [], [], {}, {}
     per_label = pd.DataFrame({"label": labels, "train_prevalence": targets["train"].mean(axis=0)})
@@ -158,21 +210,29 @@ def run_fold(
         ("chemeleon_frozen", False, 0.0),
         ("chemeleon_finetuned", True, ENCODER_LR),
     ):
-        print(f"fold{fold}: training {name}", flush=True)
+        print(f"fold{fold}: training {name} with {loss}", flush=True)
         model, epoch, valid_score, history = fit_candidate(
             source, graphs, targets, fine_tune=fine_tune, head_lr=HEAD_LR, encoder_lr=encoder_lr,
-            epochs=epochs, device=device,
+            epochs=epochs, device=device, loss=loss, zero_weight=zero_weight,
+            class_priors=ordered_priors,
         )
         params = {"fine_tune": fine_tune, "head_lr": HEAD_LR, "encoder_lr": encoder_lr,
-                  "batch_size": BATCH_SIZE, "seed": SEED}
+                  "batch_size": BATCH_SIZE, "seed": SEED, "loss": loss}
+        if loss == "wbce":
+            params["zero_weight"] = zero_weight
+        elif loss == "nnpu":
+            params["class_priors"] = class_priors
+            params["positive_samples_per_label"] = POSITIVE_SAMPLES
         settings[name] = {**params, "epoch": epoch, "valid_score": valid_score}
-        history_rows.extend({"model": name, **row} for row in history)
+        history_rows.extend({"model": name, "loss": loss, **row} for row in history)
 
         for split in ("valid", "test"):
             scores = predict(model, graphs[split], device)
-            lrap, macro_ap, aps = ranking_metrics(targets[split], scores)
+            lrap = label_ranking_average_precision_score(targets[split], scores)
+            aps = per_label_average_precision(targets[split], scores)
+            macro_ap = float(np.nanmean(aps))
             metric_rows.append({
-                "fold": fold, "fingerprint": "chemeleon", "model": name, "split": split,
+                "fold": fold, "fingerprint": "chemeleon", "model": name, "split": split, "loss": loss,
                 "lrap": lrap, "map": macro_ap, "score": selection_score(lrap, macro_ap),
             })
             per_label[f"{split}_ap_{name}"] = aps
@@ -210,6 +270,10 @@ def main() -> None:
     parser.add_argument("--n-folds", type=int, help="Run the first N folds (default: all)")
     parser.add_argument("--epochs", type=int, default=20, help="Epoch limit per candidate (default: 20)")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Training device (default: cpu)")
+    parser.add_argument("--loss", choices=("bce", "wbce", "nnpu"), default="bce", help="Training loss (default: bce)")
+    parser.add_argument("--zero-weight", type=float, default=0.5, help="Weight of recorded zeros for WBCE")
+    parser.add_argument("--class-priors", type=Path, help="JSON mapping descriptor names to estimated true prevalences for nnPU")
+    parser.add_argument("--output-dir", type=Path, help="Override the loss-specific results directory")
     args = parser.parse_args()
 
     folds = sorted(int(path.name[4:]) for path in DATA_DIR.glob("fold*")
@@ -222,18 +286,36 @@ def main() -> None:
         parser.error("--epochs must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable in this environment")
+    if args.loss == "wbce" and not 0 < args.zero_weight <= 1:
+        parser.error("--zero-weight must be in (0, 1]")
+    class_priors = None
+    if args.loss == "nnpu":
+        if args.class_priors is None:
+            parser.error("--loss nnpu requires --class-priors")
+        try:
+            class_priors = json.loads(args.class_priors.read_text())
+        except (OSError, ValueError) as error:
+            parser.error(f"Could not load class priors: {error}")
+        if not isinstance(class_priors, dict) or not all(
+            type(value) in (int, float) and 0 < value < 1 for value in class_priors.values()
+        ):
+            parser.error("Class priors must map descriptor names to probabilities in (0, 1)")
 
     device = torch.device(args.device)
     source = CheMeleonFingerprint(device="cpu")
+    default_output = OUT_DIR if args.loss == "bce" else OUT_DIR.with_name(f"{OUT_DIR.name}_{args.loss}")
+    output_dir = args.output_dir or default_output
     metrics = pd.concat([
-        run_fold(fold, source, epochs=args.epochs, device=device)
+        run_fold(fold, source, epochs=args.epochs, device=device, loss=args.loss,
+                 zero_weight=args.zero_weight, class_priors=class_priors, output_dir=output_dir)
         for fold in folds[:args.n_folds]
     ], ignore_index=True)
-    metrics.to_csv(OUT_DIR / "all_fold_metrics.csv", index=False)
+    metrics.to_csv(output_dir / "all_fold_metrics.csv", index=False)
     summary = summarise(metrics)
-    summary.to_csv(OUT_DIR / "summary.csv", index=False)
+    summary["loss"] = args.loss
+    summary.to_csv(output_dir / "summary.csv", index=False)
     print(summary.to_string(index=False))
-    print(f"Results saved to {OUT_DIR}")
+    print(f"Results saved to {output_dir}")
 
 
 if __name__ == "__main__":

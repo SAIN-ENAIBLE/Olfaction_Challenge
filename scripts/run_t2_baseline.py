@@ -10,25 +10,23 @@ import joblib
 import numpy as np
 import pandas as pd
 import torch
-from scipy.stats import spearmanr
-from sklearn.base import clone
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.linear_model import Ridge
 from sklearn.metrics import ndcg_score
-from sklearn.model_selection import ParameterGrid
-from sklearn.multioutput import MultiOutputRegressor
-from sklearn.neural_network import MLPRegressor
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 from torch.nn import functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from src.base_models import (
+    boosting_grid_regressor,
+    random_forest_grid_regressor,
+    t2_mlp_grid,
+    t2_ridge_grid,
+)
 from src.chemeleon_fingerprint import CheMeleonFingerprint
 from src.embeddings import MoleculeDescriptor
 from src.load_data import load_split as load_odor_split
+from src.metrics import cosine_distance, mean_descriptor_spearman
 from src.morgan_fingerprint import MorganFingerprint
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 
@@ -82,14 +80,10 @@ def fit_embeddings(model, x_train, y_train, x_valid, y_valid):
 def profile_metrics(targets: torch.Tensor, predictions: torch.Tensor) -> dict[str, float]:
     """Compute Task 2 metrics on the original intensity scale."""
     y, pred = targets.numpy(), predictions.numpy()
-    correlations = [
-        spearmanr(a, b).statistic for a, b in zip(y.T, pred.T)
-        if np.ptp(a) > 0 and np.ptp(b) > 0
-    ]
     return {
         "ndcg7": ndcg_score(y, pred, k=7),
-        "spearman": float(np.mean(correlations)) if correlations else float("nan"),
-        "cosine_distance": (1 - F.cosine_similarity(targets, predictions)).mean().item(),
+        "spearman": mean_descriptor_spearman(y, pred),
+        "cosine_distance": cosine_distance(y, pred),
     }
 
 
@@ -100,34 +94,21 @@ def fit_classical(
     scale: torch.Tensor,
 ) -> tuple[dict, dict, pd.DataFrame]:
     """Tune the regressors by validation MSE on standardized targets."""
-    models_and_grids = {
-        "ridge": (
-            make_pipeline(StandardScaler(), Ridge()),
-            {"ridge__alpha": [1.0, 10.0, 100.0, 1000.0]},
-        ),
-        "gradient_boosting": (
-            MultiOutputRegressor(HistGradientBoostingRegressor(
-                max_iter=80, max_leaf_nodes=15, max_bins=32, l2_regularization=0.1,
-                early_stopping=False, random_state=SEED,
-            )),
-            {"estimator__learning_rate": [0.05, 0.1], "estimator__min_samples_leaf": [5, 15]},
-        ),
-        "mlp": (
-            make_pipeline(StandardScaler(), MLPRegressor(
-                batch_size=32, max_iter=300, random_state=SEED,
-            )),
-            {"mlpregressor__hidden_layer_sizes": [(64,), (128,)],
-             "mlpregressor__alpha": [0.001, 0.1]},
-        ),
+    searches = {
+        "ridge": t2_ridge_grid(),
+        "gradient_boosting": boosting_grid_regressor(seed=SEED),
+        "random_forest": random_forest_grid_regressor(seed=SEED),
+        "mlp": t2_mlp_grid(seed=SEED),
     }
     x_train, x_valid = features["train"].numpy(), features["valid"].numpy()
     y_train = ((targets["train"] - mean) / scale).numpy()
     y_valid = ((targets["valid"] - mean) / scale).numpy()
     models, best_params, search = {}, {}, []
-    for name, (estimator, grid) in models_and_grids.items():
+    for name, candidates in searches.items():
         lowest_loss = float("inf")
-        for params in ParameterGrid(grid):
-            candidate = clone(estimator).set_params(**params).fit(x_train, y_train)
+        for spec in candidates:
+            params = spec["params"]
+            candidate = spec["build"]().fit(x_train, y_train)
             pred = candidate.predict(x_valid)
             loss = float(np.mean((pred - y_valid) ** 2))
             if not np.isfinite(loss):
