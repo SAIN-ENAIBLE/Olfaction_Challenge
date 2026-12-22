@@ -26,8 +26,10 @@ from src.base_models import (
 from src.chemeleon_fingerprint import CheMeleonFingerprint
 from src.embeddings import MoleculeDescriptor
 from src.load_data import load_split as load_odor_split
+from src.loss_function import ordinal_loss
 from src.metrics import cosine_distance, mean_descriptor_spearman
 from src.morgan_fingerprint import MorganFingerprint
+from src.nn_models import OrdinalMoleculeDescriptor
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 
 DATA_DIR = ROOT / "data" / "T2_odor_profile"
@@ -46,7 +48,7 @@ def load_split(fold: int, split: str) -> tuple[pd.DataFrame, torch.Tensor, list[
     return frame[["CID", "SMILES"]], torch.from_numpy(ratings), descriptors
 
 
-def fit_embeddings(model, x_train, y_train, x_valid, y_valid):
+def fit_embeddings(model, x_train, y_train, x_valid, y_valid, *, loss_name: str = "mse"):
     """Fit both encoders in full batches and restore the lowest validation MSE."""
     mean = y_train.mean(dim=0)
     scale = y_train.std(dim=0, correction=0).clamp_min(1e-6)
@@ -58,13 +60,17 @@ def fit_embeddings(model, x_train, y_train, x_valid, y_valid):
     for epoch in range(1, 301):
         model.train()
         optimizer.zero_grad()
-        loss = F.mse_loss(model(x_train), train_targets)
+        logits = model(x_train)
+        loss = ordinal_loss(logits, y_train) if loss_name == "ordinal" else F.mse_loss(logits, train_targets)
         loss.backward()
         optimizer.step()
 
         model.eval()
         with torch.no_grad():
-            valid_loss = F.mse_loss(model(x_valid), valid_targets).item()
+            predictions = model(x_valid)
+            if loss_name == "ordinal":
+                predictions = (predictions.sigmoid().sum(dim=-1) - mean) / scale
+            valid_loss = F.mse_loss(predictions, valid_targets).item()
         if not np.isfinite(valid_loss):
             raise ValueError(f"Non-finite validation loss at epoch {epoch}")
         if valid_loss < best_loss:
@@ -121,7 +127,9 @@ def fit_classical(
     return models, best_params, pd.DataFrame(search)
 
 
-def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
+def run_fold(fold: int, fingerprint: str = "morgan", *, loss_name: str = "mse", output_root: Path | None = None) -> pd.DataFrame:
+    if loss_name not in ("mse", "ordinal"):
+        raise ValueError(f"Unknown loss {loss_name!r}")
     fingerprinter = FINGERPRINTS[fingerprint]()
     fingerprint_config = {}
     if fingerprint == "morgan":
@@ -154,17 +162,20 @@ def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
     # Reset after feature extraction so the pretrained model cannot affect initialization.
     torch.manual_seed(SEED)
     config = dict(input_dim=features["train"].shape[1], n_labels=len(descriptors), embedding_dim=EMBEDDING_DIM)
-    model = MoleculeDescriptor(**config)
+    model_class = OrdinalMoleculeDescriptor if loss_name == "ordinal" else MoleculeDescriptor
+    model = model_class(**config)
     mean, scale, epoch = fit_embeddings(
-        model, features["train"], targets["train"], features["valid"], targets["valid"]
+        model, features["train"], targets["train"], features["valid"], targets["valid"], loss_name=loss_name,
     )
     classical, best_params, search = fit_classical(features, targets, mean, scale)
-    out_dir = OUT_DIR / f"t2_{fingerprint}" / f"fold{fold}"
+    run_name = f"t2_{fingerprint}" if loss_name == "mse" else f"t2_{fingerprint}_ordinal"
+    out_dir = (output_root or OUT_DIR) / run_name / f"fold{fold}"
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.save({
         "model_config": config, "state_dict": model.state_dict(), "epoch": epoch,
         "descriptors": descriptors, "target_mean": mean, "target_scale": scale,
         "fingerprint_name": fingerprint, "fingerprint": fingerprint_config,
+        "loss": loss_name,
     }, out_dir / "model.pt")
 
     rows = []
@@ -176,11 +187,15 @@ def run_fold(fold: int, fingerprint: str = "morgan") -> pd.DataFrame:
             arrays[f"{split}_cids"] = cids[split]
             arrays[f"{split}_embeddings"] = molecules.numpy()
             if split != "train":
-                predictions = (model(x) * scale + mean).clamp(0, 5)
+                predictions = model(x)
+                if loss_name == "ordinal":
+                    predictions = predictions.sigmoid().sum(dim=-1)
+                else:
+                    predictions = (predictions * scale + mean).clamp(0, 5)
                 arrays[f"{split}_predictions"] = predictions.numpy()
                 metrics = profile_metrics(targets[split], predictions)
                 rows.append({"fingerprint": fingerprint, "fold": fold,
-                             "model": "molecule_descriptor", "epoch": epoch,
+                             "model": "molecule_descriptor_ordinal" if loss_name == "ordinal" else "molecule_descriptor", "epoch": epoch,
                              "split": split, **metrics})
     np.savez_compressed(out_dir / "embeddings.npz", **arrays)
 
@@ -216,32 +231,47 @@ def main() -> None:
     parser.add_argument("--fingerprint", type=str.lower, choices=[*FINGERPRINTS, "both"],
                         default="both", help="Features to evaluate (default: Morgan and CheMeleon)")
     parser.add_argument("--n-folds", type=int, help="Train the first N folds (default: all)")
+    parser.add_argument("--loss", choices=("mse", "ordinal", "both"), default="mse", help="Neural training loss (default: mse)")
+    parser.add_argument("--output-dir", type=Path, help="Root directory for results")
     args = parser.parse_args()
     if not FOLDS:
         parser.error(f"No folds found in {DATA_DIR}")
     if args.n_folds is not None and not 1 <= args.n_folds <= len(FOLDS):
         parser.error(f"--n-folds must be between 1 and {len(FOLDS)}")
     fingerprints = ["morgan", "chemeleon"] if args.fingerprint == "both" else [args.fingerprint]
+    losses = ("mse", "ordinal") if args.loss == "both" else (args.loss,)
+    output_root = args.output_dir or (OUT_DIR / "t2_loss_comparison" if args.loss == "both" else OUT_DIR)
     runs = []
     for name in fingerprints:
-        print(f"Training {name} on folds {FOLDS[:args.n_folds]}", flush=True)
-        results = pd.concat([run_fold(fold, name) for fold in FOLDS[:args.n_folds]], ignore_index=True)
-        results.to_csv(OUT_DIR / f"t2_{name}" / "all_fold_metrics.csv", index=False)
-        runs.append(results)
+        for loss_name in losses:
+            print(f"Training {name} with {loss_name} on folds {FOLDS[:args.n_folds]}", flush=True)
+            results = pd.concat([
+                run_fold(fold, name, loss_name=loss_name, output_root=output_root)
+                for fold in FOLDS[:args.n_folds]
+            ], ignore_index=True)
+            run_name = f"t2_{name}" if loss_name == "mse" else f"t2_{name}_ordinal"
+            results.to_csv(output_root / run_name / "all_fold_metrics.csv", index=False)
+            runs.append(results.assign(loss=loss_name))
 
     combined = pd.concat(runs, ignore_index=True)
     metrics = ["ndcg7", "spearman", "cosine_distance"]
-    groups = combined.groupby(["fingerprint", "model", "split"], sort=False)
+    group_columns = ["fingerprint", "model", "split"]
+    if args.loss == "both":
+        group_columns.append("loss")
+    groups = combined.groupby(group_columns, sort=False)
     summary = groups[metrics].mean()
     summary = summary.join(groups[metrics].std().add_suffix("_std"))
     summary["folds"] = groups["fold"].nunique()
     summary = summary.reset_index()
-    if args.fingerprint == "both":
-        summary.to_csv(OUT_DIR / "t2_model_comparison.csv", index=False)
+    if args.loss == "both":
+        neural = summary[summary["model"].isin(["molecule_descriptor", "molecule_descriptor_ordinal"])]
+        neural.to_csv(output_root / "summary.csv", index=False)
+    elif args.fingerprint == "both" and args.loss == "mse":
+        summary.to_csv(output_root / "t2_model_comparison.csv", index=False)
         embedding_summary = summary.loc[
             summary["model"].eq("molecule_descriptor"), ["fingerprint", "split", *metrics, "folds"]
         ]
-        embedding_summary.to_csv(OUT_DIR / "t2_comparison.csv", index=False)
+        embedding_summary.to_csv(output_root / "t2_comparison.csv", index=False)
     print(summary.to_string(index=False))
 
 

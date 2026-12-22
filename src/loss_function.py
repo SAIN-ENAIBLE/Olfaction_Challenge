@@ -43,4 +43,15 @@ def nnpu_loss(pool_logits: Tensor, positive_logits: Tensor, class_priors: Tensor
     negative_risk = (pool_as_negative - positive_as_negative).clamp_min(0)
 
     return (positive_risk + negative_risk).mean()
-    
+
+
+def ordinal_loss(logits: Tensor, ratings: Tensor) -> Tensor:
+    """
+    logits:  (batch_size, n_labels, 5), cumulative intensity logits
+    ratings: (batch_size, n_labels), fractional panel ratings in [0, 5]
+
+    Returns a scalar loss.
+    """
+    thresholds = torch.arange(5, dtype=logits.dtype, device=logits.device)
+    targets = (ratings.to(logits).unsqueeze(-1) - thresholds).clamp(0, 1)
+    return F.binary_cross_entropy_with_logits(logits, targets)
