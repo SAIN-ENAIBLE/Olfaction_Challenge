@@ -1,4 +1,8 @@
-"""Project-specific metrics and aggregation for the olfaction tasks."""
+"""
+metrics.py
+
+Project-specific metrics and aggregation for the olfaction tasks.
+"""
 
 import numpy as np
 import pandas as pd
