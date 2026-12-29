@@ -1,0 +1,40 @@
+baseline:
+  seed: 0
+  fingerprint: both
+  morgan:
+    radius: 2
+    n_bits: 2048
+    include_chirality: true
+  embedding:
+    embedding_dim: 64
+    learning_rate: 0.005
+    weight_decay: 0.01
+    epochs: 300
+    patience: 30
+    loss: mse
+  models:
+    ridge:
+      grid:
+        alpha: [1.0, 10.0, 100.0, 1000.0]
+    gradient_boosting:
+      grid:
+        learning_rate: [0.05, 0.1]
+        min_samples_leaf: [5, 15]
+      fixed:
+        max_iter: 80
+        max_leaf_nodes: 15
+        max_bins: 32
+        l2_regularization: 0.1
+        early_stopping: false
+    random_forest:
+      grid:
+        n_estimators: [100]
+        max_depth: [12, null]
+        min_samples_leaf: [2]
+    mlp:
+      grid:
+        alpha: [0.001, 0.1]
+        hidden_layer_sizes: [[64], [128]]
+      fixed:
+        batch_size: 32
+        max_iter: 300

@@ -31,12 +31,13 @@ from src.metrics import cosine_distance, mean_descriptor_spearman
 from src.morgan_fingerprint import MorganFingerprint
 from src.nn_models import OrdinalMoleculeDescriptor
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T2_odor_profile"
 OUT_DIR = ROOT / "results"
 FINGERPRINTS = {"morgan": MorganFingerprint, "chemeleon": CheMeleonFingerprint, "rdkit": RDKitDescriptors}
-EMBEDDING_DIM = 64
-SEED = 0
+BASELINE = load_training_config("t2")["baseline"]
+EMBEDDING = BASELINE["embedding"]
 FOLDS = sorted(
     int(path.name[4:]) for path in DATA_DIR.glob("fold*")
     if path.is_dir() and path.name[4:].isdigit()
@@ -48,16 +49,21 @@ def load_split(fold: int, split: str) -> tuple[pd.DataFrame, torch.Tensor, list[
     return frame[["CID", "SMILES"]], torch.from_numpy(ratings), descriptors
 
 
-def fit_embeddings(model, x_train, y_train, x_valid, y_valid, *, loss_name: str = "mse"):
+def fit_embeddings(model, x_train, y_train, x_valid, y_valid, *, loss_name: str = EMBEDDING["loss"]):
     """Fit both encoders in full batches and restore the lowest validation MSE."""
+    epochs = EMBEDDING["epochs"]
+    if epochs < 1:
+        raise ValueError("Embedding epochs must be positive")
     mean = y_train.mean(dim=0)
     scale = y_train.std(dim=0, correction=0).clamp_min(1e-6)
     train_targets = (y_train - mean) / scale
     valid_targets = (y_valid - mean) / scale
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=EMBEDDING["learning_rate"], weight_decay=EMBEDDING["weight_decay"],
+    )
     best_loss = float("inf")
     best_epoch = 0
-    for epoch in range(1, 301):
+    for epoch in range(1, epochs + 1):
         model.train()
         optimizer.zero_grad()
         logits = model(x_train)
@@ -77,7 +83,7 @@ def fit_embeddings(model, x_train, y_train, x_valid, y_valid, *, loss_name: str 
             best_state = deepcopy(model.state_dict())
             best_loss = valid_loss
             best_epoch = epoch
-        elif epoch - best_epoch >= 30:
+        elif epoch - best_epoch >= EMBEDDING["patience"]:
             break
     model.load_state_dict(best_state)
     return mean, scale, best_epoch
@@ -102,9 +108,9 @@ def fit_classical(
     """Tune the regressors by validation MSE on standardized targets."""
     searches = {
         "ridge": t2_ridge_grid(),
-        "gradient_boosting": boosting_grid_regressor(seed=SEED),
-        "random_forest": random_forest_grid_regressor(seed=SEED),
-        "mlp": t2_mlp_grid(seed=SEED),
+        "gradient_boosting": boosting_grid_regressor(),
+        "random_forest": random_forest_grid_regressor(),
+        "mlp": t2_mlp_grid(),
     }
     x_train, x_valid = features["train"].numpy(), features["valid"].numpy()
     y_train = ((targets["train"] - mean) / scale).numpy()
@@ -127,14 +133,13 @@ def fit_classical(
     return models, best_params, pd.DataFrame(search)
 
 
-def run_fold(fold: int, fingerprint: str = "morgan", *, loss_name: str = "mse", output_root: Path | None = None) -> pd.DataFrame:
+def run_fold(
+    fold: int, fingerprint: str = "morgan", *, loss_name: str = EMBEDDING["loss"], output_root: Path | None = None,
+) -> pd.DataFrame:
     if loss_name not in ("mse", "ordinal"):
         raise ValueError(f"Unknown loss {loss_name!r}")
-    fingerprinter = FINGERPRINTS[fingerprint]()
-    fingerprint_config = {}
-    if fingerprint == "morgan":
-        fingerprint_config = dict(radius=fingerprinter.radius, n_bits=fingerprinter.n_bits,
-                                  include_chirality=fingerprinter.include_chirality)
+    fingerprint_config = BASELINE["morgan"] if fingerprint == "morgan" else {}
+    fingerprinter = FINGERPRINTS[fingerprint](**fingerprint_config)
     features, targets, cids = {}, {}, {}
     descriptors = None
     for split in ("train", "valid", "test"):
@@ -160,8 +165,9 @@ def run_fold(fold: int, fingerprint: str = "morgan", *, loss_name: str = "mse", 
     features = {split: torch.from_numpy(values).float() for split, values in features.items()}
 
     # Reset after feature extraction so the pretrained model cannot affect initialization.
-    torch.manual_seed(SEED)
-    config = dict(input_dim=features["train"].shape[1], n_labels=len(descriptors), embedding_dim=EMBEDDING_DIM)
+    torch.manual_seed(BASELINE["seed"])
+    config = dict(input_dim=features["train"].shape[1], n_labels=len(descriptors),
+                  embedding_dim=EMBEDDING["embedding_dim"])
     model_class = OrdinalMoleculeDescriptor if loss_name == "ordinal" else MoleculeDescriptor
     model = model_class(**config)
     mean, scale, epoch = fit_embeddings(
@@ -229,9 +235,11 @@ def run_fold(fold: int, fingerprint: str = "morgan", *, loss_name: str = "mse", 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fingerprint", type=str.lower, choices=[*FINGERPRINTS, "both"],
-                        default="both", help="Features to evaluate (default: Morgan and CheMeleon)")
+                        default=BASELINE["fingerprint"],
+                        help="Features to evaluate (default: %(default)s). 'both' runs Morgan and CheMeleon.")
     parser.add_argument("--n-folds", type=int, help="Train the first N folds (default: all)")
-    parser.add_argument("--loss", choices=("mse", "ordinal", "both"), default="mse", help="Neural training loss (default: mse)")
+    parser.add_argument("--loss", choices=("mse", "ordinal", "both"), default=EMBEDDING["loss"],
+                        help="Neural training loss (default: %(default)s)")
     parser.add_argument("--output-dir", type=Path, help="Root directory for results")
     args = parser.parse_args()
     if not FOLDS:

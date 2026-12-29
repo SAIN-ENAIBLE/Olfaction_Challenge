@@ -28,9 +28,11 @@ if not __package__:
 from src.base_models import t4_ridge_grid
 from src.morgan_fingerprint import MorganFingerprint
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T4_mixture_similarity"
 OUT_DIR = ROOT / "results" / "t4_morgan"
+BASELINE = load_training_config("t4")["baseline"]
 SPLITS = ("train", "valid", "test")
 MIXTURE_COLUMNS = ("mixture_A_cids", "mixture_B_cids")
 
@@ -79,7 +81,7 @@ def run_fold(
     fingerprint_config: dict,
     output_dir: Path,
     *,
-    fingerprint: str = "morgan",
+    fingerprint: str = BASELINE["fingerprint"],
 ) -> pd.DataFrame:
     frames = {split: load_split(fold, split) for split in SPLITS}
     targets = {
@@ -192,8 +194,8 @@ def main() -> None:
     parser.add_argument(
         "--fingerprint",
         choices=("morgan", "rdkit"),
-        default="morgan",
-        help="Molecular features (default: Morgan)",
+        default=BASELINE["fingerprint"],
+        help="Molecular features (default: %(default)s)",
     )
     parser.add_argument("--output-dir", type=Path, help="Directory for run artifacts")
     args = parser.parse_args()
@@ -211,13 +213,11 @@ def main() -> None:
     if args.fingerprint == "rdkit":
         fingerprinter = RDKitDescriptors()
         fingerprint_config = {"feature_names": list(fingerprinter.feature_names)}
+    elif args.fingerprint == "morgan":
+        fingerprint_config = BASELINE["morgan"]
+        fingerprinter = MorganFingerprint(**fingerprint_config)
     else:
-        fingerprinter = MorganFingerprint()
-        fingerprint_config = {
-            "radius": fingerprinter.radius,
-            "n_bits": fingerprinter.n_bits,
-            "include_chirality": fingerprinter.include_chirality,
-        }
+        parser.error(f"Unknown fingerprint in configs/t4.yaml: {args.fingerprint!r}")
     default_output_dir = (
         OUT_DIR if args.fingerprint == "morgan" else OUT_DIR.with_name("t4_rdkit")
     )

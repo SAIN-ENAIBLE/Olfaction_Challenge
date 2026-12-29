@@ -49,9 +49,11 @@ from src.metrics import (
 )
 from src.morgan_fingerprint import MorganFingerprint
 from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results"
+BASELINE = load_training_config("t1")["baseline"]
 OPENPOM_CACHE_DIR = ROOT / ".cache" / "openpom"
 DEFAULT_OPENPOM_CHECKPOINT = OPENPOM_CACHE_DIR / "checkpoint2.pt"
 DEFAULT_OPENPOM_TRAINING_CSV = OPENPOM_CACHE_DIR / "training.csv"
@@ -61,15 +63,9 @@ FINGERPRINT_LABELS = {
     "rdkit": "RDKit descriptors",
     "openpom": "OpenPOM embeddings",
 }
-SEED = 0
 
 # Detecting each fold automatically
 FOLDS = sorted(int(path.name[4:]) for path in DATA_DIR.glob("fold*") if path.is_dir() and path.name[4:].isdigit())
-
-# Morgan Fingerprint configuration
-RADIUS = 2
-MORGAN_BITS = 2048
-MORGAN_CHIRALITY = True
 
 MODEL_ORDER = [
     "label_frequency",
@@ -97,9 +93,9 @@ MODEL_COLORS = {
 def embed_unique(
     smiles: list[str],
     out_dir: Path,
-    batch_size: int = 256,
+    batch_size: int = BASELINE["embedding_batch_size"],
     *,
-    fingerprint: str = "chemeleon",
+    fingerprint: str = BASELINE["fingerprint"],
     openpom_checkpoint: Path | None = None,
 ) -> np.ndarray:
     if fingerprint not in FINGERPRINT_LABELS:
@@ -107,7 +103,7 @@ def embed_unique(
     cache_path = out_dir / f"{fingerprint}_embeddings.npz"
     settings: dict[str, int | bool | str] = {}
     if fingerprint == "morgan":
-        settings = dict(radius=RADIUS, n_bits=MORGAN_BITS, include_chirality=MORGAN_CHIRALITY)
+        settings = BASELINE["morgan"]
     elif fingerprint == "rdkit":
         settings["rdkit_version"] = rdBase.rdkitVersion
     elif fingerprint == "openpom":
@@ -176,10 +172,10 @@ def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict]
     # pos_weight = neg_counts / np.maximum(pos_counts, 1)
 
     searches = {
-        "logistic_regression": logistic_grid(seed=SEED),
-        "gradient_boosting": boosting_grid_classifier(seed=SEED),
-        "random_forest": random_forest_grid_classifier(seed=SEED),
-        "mlp": mlp_grid(seed=SEED),
+        "logistic_regression": logistic_grid(),
+        "gradient_boosting": boosting_grid_classifier(),
+        "random_forest": random_forest_grid_classifier(),
+        "mlp": mlp_grid(),
     }
     best_models = {}
     best_params = {}
@@ -337,7 +333,7 @@ def results_dir(fingerprint: str) -> Path:
 
 
 def run_fold(
-    fold: int, fingerprint: str = "chemeleon", *, output_root: Path | None = None,
+    fold: int, fingerprint: str = BASELINE["fingerprint"], *, output_root: Path | None = None,
     openpom_checkpoint: Path | None = None,
 ) -> pd.DataFrame:
     out_dir = (output_root or results_dir(fingerprint)) / f"fold{fold}"
@@ -509,8 +505,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--n-folds", type=int, default=None,
                         help="Number of folds to run (default: all available folds).")
-    parser.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS), default="chemeleon",
-                        help="Choice of fingerprint to run over each fold (default: chemeleon).")
+    parser.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS),
+                        default=BASELINE["fingerprint"],
+                        help="Choice of fingerprint to run over each fold (default: %(default)s).")
     parser.add_argument("--openpom-checkpoint", type=Path, help="OpenPOM checkpoint (default: .cache/openpom/checkpoint2.pt)")
     parser.add_argument("--openpom-training-csv", type=Path,
                         help="Overlap audit CSV (default for the cached checkpoint: .cache/openpom/training.csv)")

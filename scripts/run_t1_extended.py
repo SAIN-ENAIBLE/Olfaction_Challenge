@@ -27,18 +27,11 @@ from src.load_data import SPLITS, load_fold
 from src.loss_function import nnpu_loss, weighted_bce_loss
 from src.metrics import macro_mean_average_precision, per_label_average_precision, selection_score, summarise
 from src.nn_models import OdorClassifier
+from src.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results" / "t1_extended"
-
-SEED = 0
-
-# CheMeleon configs
-BATCH_SIZE = 64
-POSITIVE_SAMPLES = 8
-PATIENCE = 5
-HEAD_LR = 1e-3
-ENCODER_LR = 1e-5
+TRAINING = load_training_config("t1")["extended"]
 
 
 def load_data(fold: int) -> tuple[dict[str, pd.DataFrame], dict[str, np.ndarray], list[str]]:
@@ -50,8 +43,9 @@ def load_data(fold: int) -> tuple[dict[str, pd.DataFrame], dict[str, np.ndarray]
 def predict(model: OdorClassifier, graphs: list[MolGraph], device: str | torch.device) -> np.ndarray:
     model.eval()
     probs = []
-    for start in range(0, len(graphs), BATCH_SIZE):
-        batch = BatchMolGraph(graphs[start:start + BATCH_SIZE])
+    batch_size = TRAINING["batch_size"]
+    for start in range(0, len(graphs), batch_size):
+        batch = BatchMolGraph(graphs[start:start + batch_size])
         batch.to(device)
         probs.append(model(batch).sigmoid().cpu().numpy())
 
@@ -88,13 +82,16 @@ def fit_candidate(
     encoder_lr: float,
     epochs: int,
     device: torch.device,
-    loss: str = "bce",
-    zero_weight: float = 0.5,
+    loss: str = TRAINING["loss"],
+    zero_weight: float = TRAINING["zero_weight"],
     class_priors: list[float] | None = None) -> tuple[OdorClassifier, int, float, list[dict]]:
-    torch.manual_seed(SEED)
-    shuffle = torch.Generator().manual_seed(SEED)
+    seed = TRAINING["seed"]
+    batch_size = TRAINING["batch_size"]
+    positive_samples = TRAINING["positive_samples_per_label"]
+    torch.manual_seed(seed)
+    shuffle = torch.Generator().manual_seed(seed)
     model = OdorClassifier(
-        deepcopy(source.model), targets["train"].shape[1], fine_tune=fine_tune
+        deepcopy(source.model), targets["train"].shape[1], fine_tune=fine_tune, **TRAINING["head"]
     ).to(device)
     groups = [{"params": model.head.parameters(), "lr": head_lr}]
     if fine_tune:
@@ -102,7 +99,7 @@ def fit_candidate(
             "params": model.backbone.message_passing.parameters(),
             "lr": encoder_lr,
         })
-    optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(groups, weight_decay=TRAINING["weight_decay"])
     criterion = nn.BCEWithLogitsLoss()
     y_train = torch.as_tensor(targets["train"], dtype=torch.float32, device=device)
 
@@ -122,7 +119,7 @@ def fit_candidate(
         ]
         if any(len(rows) == 0 for rows in positive_rows):
             raise ValueError("nnPU requires recorded positives for every descriptor")
-        positive_rng = torch.Generator().manual_seed(SEED)
+        positive_rng = torch.Generator().manual_seed(seed)
 
     best_state = None
     best_score = -np.inf
@@ -135,7 +132,7 @@ def fit_candidate(
             model.backbone.eval()
 
         order = torch.randperm(len(y_train), generator=shuffle)
-        for indices in order.split(BATCH_SIZE):
+        for indices in order.split(batch_size):
             batch = BatchMolGraph([graphs["train"][i] for i in indices.tolist()])
             batch.to(device)
             optimizer.zero_grad(set_to_none=True)
@@ -147,7 +144,7 @@ def fit_candidate(
                 batch_loss = weighted_bce_loss(logits, observed, zero_weight)
             else:
                 sampled_rows = torch.stack([
-                    rows[torch.randint(len(rows), (POSITIVE_SAMPLES,), generator=positive_rng)]
+                    rows[torch.randint(len(rows), (positive_samples,), generator=positive_rng)]
                     for rows in positive_rows
                 ], dim=1)
                 positive_batch = BatchMolGraph([
@@ -156,7 +153,7 @@ def fit_candidate(
                 positive_batch.to(device)
                 # Keep the logit for the descriptor each molecule was sampled for.
                 positive_logits = model(positive_batch).reshape(
-                    POSITIVE_SAMPLES, n_labels, n_labels
+                    positive_samples, n_labels, n_labels
                 ).diagonal(dim1=1, dim2=2)
                 batch_loss = nnpu_loss(logits, positive_logits, priors)
             batch_loss.backward()
@@ -177,7 +174,7 @@ def fit_candidate(
                 name: value.detach().cpu().clone()
                 for name, value in model.state_dict().items()
             }
-        elif epoch - best_epoch >= PATIENCE:
+        elif epoch - best_epoch >= TRAINING["patience"]:
             break
 
     if best_state is None:
@@ -188,7 +185,7 @@ def fit_candidate(
 
 def run_fold(
     fold: int, source: CheMeleonFingerprint, *, epochs: int, device: torch.device,
-    loss: str = "bce", zero_weight: float = 0.5,
+    loss: str = TRAINING["loss"], zero_weight: float = TRAINING["zero_weight"],
     class_priors: dict[str, float] | None = None, output_dir: Path | None = None,
 ) -> pd.DataFrame:
     frames, targets, labels = load_data(fold)
@@ -208,21 +205,23 @@ def run_fold(
 
     for name, fine_tune, encoder_lr in (
         ("chemeleon_frozen", False, 0.0),
-        ("chemeleon_finetuned", True, ENCODER_LR),
+        ("chemeleon_finetuned", True, TRAINING["encoder_lr"]),
     ):
         print(f"fold{fold}: training {name} with {loss}", flush=True)
         model, epoch, valid_score, history = fit_candidate(
-            source, graphs, targets, fine_tune=fine_tune, head_lr=HEAD_LR, encoder_lr=encoder_lr,
+            source, graphs, targets, fine_tune=fine_tune, head_lr=TRAINING["head_lr"], encoder_lr=encoder_lr,
             epochs=epochs, device=device, loss=loss, zero_weight=zero_weight,
             class_priors=ordered_priors,
         )
-        params = {"fine_tune": fine_tune, "head_lr": HEAD_LR, "encoder_lr": encoder_lr,
-                  "batch_size": BATCH_SIZE, "seed": SEED, "loss": loss}
+        params = {"fine_tune": fine_tune, "head_lr": TRAINING["head_lr"], "encoder_lr": encoder_lr,
+                  "batch_size": TRAINING["batch_size"], "seed": TRAINING["seed"], "loss": loss,
+                  "head": TRAINING["head"], "weight_decay": TRAINING["weight_decay"],
+                  "patience": TRAINING["patience"], "max_epochs": epochs}
         if loss == "wbce":
             params["zero_weight"] = zero_weight
         elif loss == "nnpu":
             params["class_priors"] = class_priors
-            params["positive_samples_per_label"] = POSITIVE_SAMPLES
+            params["positive_samples_per_label"] = TRAINING["positive_samples_per_label"]
         settings[name] = {**params, "epoch": epoch, "valid_score": valid_score}
         history_rows.extend({"model": name, "loss": loss, **row} for row in history)
 
@@ -268,10 +267,13 @@ def run_fold(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-folds", type=int, help="Run the first N folds (default: all)")
-    parser.add_argument("--epochs", type=int, default=20, help="Epoch limit per candidate (default: 20)")
+    parser.add_argument("--epochs", type=int, default=TRAINING["epochs"],
+                        help="Epoch limit per candidate (default: %(default)s)")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Training device (default: cpu)")
-    parser.add_argument("--loss", choices=("bce", "wbce", "nnpu"), default="bce", help="Training loss (default: bce)")
-    parser.add_argument("--zero-weight", type=float, default=0.5, help="Weight of recorded zeros for WBCE")
+    parser.add_argument("--loss", choices=("bce", "wbce", "nnpu"), default=TRAINING["loss"],
+                        help="Training loss (default: %(default)s)")
+    parser.add_argument("--zero-weight", type=float, default=TRAINING["zero_weight"],
+                        help="Weight of recorded zeros for WBCE (default: %(default)s)")
     parser.add_argument("--class-priors", type=Path, help="JSON mapping descriptor names to estimated true prevalences for nnPU")
     parser.add_argument("--output-dir", type=Path, help="Override the loss-specific results directory")
     args = parser.parse_args()
