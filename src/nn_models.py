@@ -17,17 +17,20 @@ else:
 
 
 class OdorClassifier(nn.Module):
-    def __init__(self, backbone: MPNN, n_labels: int, *, fine_tune: bool) -> None:
+    def __init__(
+        self, backbone: MPNN, n_labels: int, *, fine_tune: bool,
+        hidden_dim: int = 128, dropout: float = 0.1,
+    ) -> None:
         super().__init__()
         self.backbone = backbone
         self.fine_tune = fine_tune
         self.n_labels = n_labels
         self.backbone.requires_grad_(fine_tune)
         self.head = nn.Sequential(
-            nn.Linear(backbone.message_passing.output_dim, 128),
+            nn.Linear(backbone.message_passing.output_dim, hidden_dim),
             nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(128, n_labels)
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, n_labels)
         )
 
     def forward(self, batch: BatchMolGraph) -> Tensor:
