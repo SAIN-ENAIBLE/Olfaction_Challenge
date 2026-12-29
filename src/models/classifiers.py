@@ -1,4 +1,8 @@
-"""Neural classifiers for odor labels."""
+"""
+classifiers.py
+
+Neural classifiers for odor labels.
+"""
 
 import torch
 from chemprop.data import BatchMolGraph

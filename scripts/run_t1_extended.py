@@ -27,10 +27,11 @@ from src.load_data import SPLITS, load_fold
 from src.training.loss_function import nnpu_loss, weighted_bce_loss
 from src.evaluation.metrics import macro_mean_average_precision, per_label_average_precision, selection_score, summarise
 from src.models.classifiers import OdorClassifier
+from src.training.results import finish_run, fold_dir, start_run
 from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
-OUT_DIR = ROOT / "results" / "t1_extended"
+OUT_DIR = ROOT / "results"
 TRAINING = load_training_config("t1")["extended"]
 
 
@@ -184,9 +185,9 @@ def fit_candidate(
 
 
 def run_fold(
-    fold: int, source: CheMeleonFingerprint, *, epochs: int, device: torch.device,
+    fold: int, source: CheMeleonFingerprint, *, epochs: int, device: torch.device, run_dir: Path,
     loss: str = TRAINING["loss"], zero_weight: float = TRAINING["zero_weight"],
-    class_priors: dict[str, float] | None = None, output_dir: Path | None = None,
+    class_priors: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     frames, targets, labels = load_data(fold)
     ordered_priors = None
@@ -195,9 +196,7 @@ def run_fold(
             raise ValueError("nnPU class-prior names must match the dataset descriptors")
         ordered_priors = [class_priors[label] for label in labels]
     graphs = prepare_graphs(frames, source)
-    default_output = OUT_DIR if loss == "bce" else OUT_DIR.with_name(f"{OUT_DIR.name}_{loss}")
-    out_dir = (output_dir or default_output) / f"fold{fold}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = fold_dir(run_dir, fold)
     metric_rows, history_rows, settings, test_scores = [], [], {}, {}
     per_label = pd.DataFrame({"label": labels, "train_prevalence": targets["train"].mean(axis=0)})
     for split in SPLITS:
@@ -236,7 +235,7 @@ def run_fold(
             })
             per_label[f"{split}_ap_{name}"] = aps
             if split == "test":
-                test_scores[f"score_{name}"] = scores
+                test_scores[name] = scores
 
         model.cpu()
         torch.save({
@@ -251,11 +250,11 @@ def run_fold(
         "selected_on_validation": selected, "candidates": settings,
     }, indent=2) + "\n")
     np.savez_compressed(
-        out_dir / "test_scores.npz",
-        cids=frames["test"]["CID"].to_numpy(),
+        out_dir / "predictions.npz",
+        test_ids=frames["test"]["CID"].to_numpy(),
         labels=np.array(labels),
-        y_true=targets["test"],
-        **test_scores,
+        test_targets=targets["test"],
+        **{f"test_predictions_{name}": scores for name, scores in test_scores.items()},
     )
     metrics = pd.DataFrame(metric_rows)
     metrics.to_csv(out_dir / "metrics.csv", index=False)
@@ -275,7 +274,7 @@ def main() -> None:
     parser.add_argument("--zero-weight", type=float, default=TRAINING["zero_weight"],
                         help="Weight of recorded zeros for WBCE (default: %(default)s)")
     parser.add_argument("--class-priors", type=Path, help="JSON mapping descriptor names to estimated true prevalences for nnPU")
-    parser.add_argument("--output-dir", type=Path, help="Override the loss-specific results directory")
+    parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Root directory for results")
     args = parser.parse_args()
 
     folds = sorted(int(path.name[4:]) for path in DATA_DIR.glob("fold*")
@@ -304,20 +303,28 @@ def main() -> None:
             parser.error("Class priors must map descriptor names to probabilities in (0, 1)")
 
     device = torch.device(args.device)
+    selected_folds = folds[:args.n_folds]
+    settings = {**TRAINING, "epochs": args.epochs, "device": str(device), "loss": args.loss}
+    if args.loss == "wbce":
+        settings["zero_weight"] = args.zero_weight
+    elif args.loss == "nnpu":
+        settings["class_priors"] = class_priors
+    run_dir = start_run(
+        args.output_dir, task="t1", experiment=f"extended_chemeleon_{args.loss}",
+        runner=Path(__file__).name, fingerprint="chemeleon", loss=args.loss,
+        folds=selected_folds, settings=settings,
+    )
     source = CheMeleonFingerprint(device="cpu")
-    default_output = OUT_DIR if args.loss == "bce" else OUT_DIR.with_name(f"{OUT_DIR.name}_{args.loss}")
-    output_dir = args.output_dir or default_output
     metrics = pd.concat([
         run_fold(fold, source, epochs=args.epochs, device=device, loss=args.loss,
-                 zero_weight=args.zero_weight, class_priors=class_priors, output_dir=output_dir)
-        for fold in folds[:args.n_folds]
+                 zero_weight=args.zero_weight, class_priors=class_priors, run_dir=run_dir)
+        for fold in selected_folds
     ], ignore_index=True)
-    metrics.to_csv(output_dir / "all_fold_metrics.csv", index=False)
     summary = summarise(metrics)
     summary["loss"] = args.loss
-    summary.to_csv(output_dir / "summary.csv", index=False)
+    finish_run(run_dir, metrics, summary)
     print(summary.to_string(index=False))
-    print(f"Results saved to {output_dir}")
+    print(f"Results saved to {run_dir}")
 
 
 if __name__ == "__main__":
