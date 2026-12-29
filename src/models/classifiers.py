@@ -1,19 +1,9 @@
-"""
-nn_models.py
-
-Neural networks for odor prediction.
-"""
+"""Neural classifiers for odor labels."""
 
 import torch
 from chemprop.data import BatchMolGraph
 from chemprop.models import MPNN
 from torch import Tensor, nn
-from torch.nn import functional as F
-
-if __package__:
-    from .embeddings import MoleculeDescriptor
-else:
-    from embeddings import MoleculeDescriptor
 
 
 class OdorClassifier(nn.Module):
@@ -52,24 +42,8 @@ class FeatureMLP(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.LeakyReLU(),
-            nn.Linear(hidden_dim, n_outputs)
+            nn.Linear(hidden_dim // 2, n_outputs)
         )
 
     def forward(self, features: Tensor) -> Tensor:
         return self.network(features)
-
-
-class OrdinalMoleculeDescriptor(MoleculeDescriptor):
-    """Predict ordered cumulative logits for the five intensity thresholds."""
-
-    def __init__(self, input_dim: int, n_labels: int, embedding_dim: int) -> None:
-        super().__init__(input_dim, n_labels, embedding_dim)
-        self.first_threshold = nn.Parameter(torch.full((n_labels, 1), -2.0))
-        self.threshold_gaps = nn.Parameter(torch.full((n_labels, 4), 0.5))
-
-    def forward(self, features: Tensor) -> Tensor:
-        scores = super().forward(features)
-        gaps = F.softplus(self.threshold_gaps)
-        thresholds = torch.cat((self.first_threshold, self.first_threshold + gaps.cumsum(dim=1)), dim=1)
-        return scores.unsqueeze(-1) - thresholds
-

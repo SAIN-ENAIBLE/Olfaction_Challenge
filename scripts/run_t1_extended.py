@@ -22,12 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from src.chemeleon_fingerprint import CheMeleonFingerprint
+from src.features.chemeleon_fingerprint import CheMeleonFingerprint
 from src.load_data import SPLITS, load_fold
-from src.loss_function import nnpu_loss, weighted_bce_loss
-from src.metrics import macro_mean_average_precision, per_label_average_precision, selection_score, summarise
-from src.nn_models import OdorClassifier
-from src.training_config import load_training_config
+from src.training.loss_function import nnpu_loss, weighted_bce_loss
+from src.evaluation.metrics import macro_mean_average_precision, per_label_average_precision, selection_score, summarise
+from src.models.classifiers import OdorClassifier
+from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results" / "t1_extended"

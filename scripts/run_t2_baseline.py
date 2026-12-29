@@ -17,21 +17,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from src.base_models import (
+from src.models.base_models import (
     boosting_grid_regressor,
     random_forest_grid_regressor,
     t2_mlp_grid,
     t2_ridge_grid,
 )
-from src.chemeleon_fingerprint import CheMeleonFingerprint
-from src.embeddings import MoleculeDescriptor
+from src.features.chemeleon_fingerprint import CheMeleonFingerprint
 from src.load_data import load_split as load_odor_split
-from src.loss_function import ordinal_loss
-from src.metrics import cosine_distance, mean_descriptor_spearman
-from src.morgan_fingerprint import MorganFingerprint
-from src.nn_models import OrdinalMoleculeDescriptor
-from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
-from src.training_config import load_training_config
+from src.training.loss_function import ordinal_loss
+from src.evaluation.metrics import cosine_distance, mean_descriptor_spearman
+from src.features.morgan_fingerprint import MorganFingerprint
+from src.models.descriptor_models import MoleculeDescriptor, OrdinalMoleculeDescriptor
+from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T2_odor_profile"
 OUT_DIR = ROOT / "results"

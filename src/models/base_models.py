@@ -20,10 +20,7 @@ from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-if __package__:
-    from .training_config import load_training_config
-else:
-    from training_config import load_training_config
+from src.training.training_config import load_training_config
 
 
 def _grid(settings: dict, build, *, prefix: str = "") -> list[dict]:

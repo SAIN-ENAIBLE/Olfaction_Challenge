@@ -25,10 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from src.base_models import t4_ridge_grid
-from src.morgan_fingerprint import MorganFingerprint
-from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
-from src.training_config import load_training_config
+from src.models.base_models import t4_ridge_grid
+from src.features.morgan_fingerprint import MorganFingerprint
+from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T4_mixture_similarity"
 OUT_DIR = ROOT / "results" / "t4_morgan"
