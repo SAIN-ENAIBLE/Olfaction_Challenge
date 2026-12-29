@@ -1,49 +1,10 @@
-"""
-representation.py
-
-Molecule fingerprints and embeddings.
-Each of these are chosen based on https://arxiv.org/html/2611.08420, where it's found that fingerprints generally tracked graph and 3D shape similarity better than learned embeddings.
-"""
+"""Extract molecular odor embeddings with a pretrained OpenPOM model."""
 
 from pathlib import Path
 
 import numpy as np
 import torch
 from rdkit.Chem import Mol
-from torch import Tensor, nn
-
-if __package__:
-    from .rdkit_descriptors import RDKitDescriptors as RDKitDescriptors  # noqa: PLC0414
-else:
-    from rdkit_descriptors import RDKitDescriptors as RDKitDescriptors  # noqa: PLC0414
-
-
-class MoleculeDescriptor(nn.Module):
-    """Score each molecule against all descriptors in target-column order."""
-
-    def __init__(self, input_dim: int, n_labels: int, embedding_dim: int) -> None:
-        super().__init__()
-        self.molecule_encoder = nn.Sequential(
-            nn.Linear(input_dim, embedding_dim),
-            nn.ReLU()
-        )
-        self.descriptor_embeddings = nn.Embedding(n_labels, embedding_dim)
-        nn.init.xavier_uniform_(self.descriptor_embeddings.weight)
-
-    def encode_molecules(self, features: Tensor) -> Tensor:
-        """Project fingerprints into the shared embedding space."""
-        return self.molecule_encoder(features)
-
-    def encode_descriptors(self, indices: Tensor | None = None) -> Tensor:
-        """Return selected descriptor vectors, or all vectors in target-column order."""
-        if indices is None:
-            return self.descriptor_embeddings.weight
-        return self.descriptor_embeddings(indices)
-
-    def forward(self, features: Tensor) -> Tensor:
-        """Predict standardized ratings by taking pairwise dot products."""
-        return self.encode_molecules(features) @ self.encode_descriptors().T
-
 
 class OpenPOM:
     """Extract odor embeddings from a local OpenPOM classification checkpoint."""

@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
 
 
 @cache

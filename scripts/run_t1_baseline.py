@@ -33,23 +33,23 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from src.base_models import (
+from src.models.base_models import (
     boosting_grid_classifier,
     logistic_grid,
     mlp_grid,
     random_forest_grid_classifier,
 )
-from src.embeddings import OpenPOM
 from src.load_data import load_fold
-from src.metrics import (
+from src.evaluation.metrics import (
     macro_mean_average_precision,
     per_label_average_precision,
     selection_score,
     summarise,
 )
-from src.morgan_fingerprint import MorganFingerprint
-from src.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
-from src.training_config import load_training_config
+from src.features.morgan_fingerprint import MorganFingerprint
+from src.features.openpom import OpenPOM
+from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results"
@@ -128,7 +128,7 @@ def embed_unique(
         print(f"Loading OpenPOM on CPU from {openpom_checkpoint}", flush=True)
         fingerprinter = OpenPOM(openpom_checkpoint)
     else:
-        from src.chemeleon_fingerprint import CheMeleonFingerprint
+        from src.features.chemeleon_fingerprint import CheMeleonFingerprint
 
         device = "cpu"
         if torch.backends.mps.is_available():
