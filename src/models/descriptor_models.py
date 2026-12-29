@@ -1,4 +1,8 @@
-"""Neural models for predicting odor descriptor intensities."""
+"""
+descriptor_models.py
+
+Neural models for predicting odor descriptor intensities.
+"""
 
 import torch
 from torch import Tensor, nn

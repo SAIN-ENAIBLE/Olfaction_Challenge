@@ -49,6 +49,7 @@ from src.evaluation.metrics import (
 from src.features.morgan_fingerprint import MorganFingerprint
 from src.features.openpom import OpenPOM
 from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.results import finish_run, fold_dir, start_run
 from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T1_odor_labels"
@@ -320,24 +321,11 @@ def plot_ap_against_prevalence(per_label: pd.DataFrame, fig_dir: Path) -> None:
     plt.close(fig)
 
 
-def results_dir(fingerprint: str) -> Path:
-    if fingerprint == "chemeleon":
-        return OUT_DIR / "t1_chemeleon"
-    if fingerprint == "morgan":
-        return OUT_DIR / "t1_baseline_morgan"
-    if fingerprint == "rdkit":
-        return OUT_DIR / "t1_rdkit"
-    if fingerprint == "openpom":
-        return OUT_DIR / "t1_openpom"
-    raise ValueError(f"Unknown fingerprint: {fingerprint}")
-
-
 def run_fold(
-    fold: int, fingerprint: str = BASELINE["fingerprint"], *, output_root: Path | None = None,
+    fold: int, fingerprint: str, *, run_dir: Path,
     openpom_checkpoint: Path | None = None,
 ) -> pd.DataFrame:
-    out_dir = (output_root or results_dir(fingerprint)) / f"fold{fold}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = fold_dir(run_dir, fold)
     frames, targets, label_cols = load_fold(DATA_DIR, fold)
     for name, frame in frames.items():
         labels = targets[name]
@@ -426,11 +414,11 @@ def run_fold(
     per_label.to_csv(out_dir / "per_label_ap.csv", index=False)
     (out_dir / "best_params.json").write_text(json.dumps(best_params, indent=2))
     np.savez_compressed(
-        out_dir / "test_scores.npz",
+        out_dir / "predictions.npz",
         labels=np.array(label_cols),
-        cids=frames["test"]["CID"].to_numpy(),
-        y_true=targets["test"],
-        **{f"score_{name}": score_store[name] for name in MODEL_ORDER},
+        test_ids=frames["test"]["CID"].to_numpy(),
+        test_targets=targets["test"],
+        **{f"test_predictions_{name}": scores for name, scores in score_store.items()},
     )
     title = f"T1 fold {fold} — {FINGERPRINT_LABELS[fingerprint]}"
     save_figures(summary, per_label, out_dir / "figures", title)
@@ -467,13 +455,22 @@ def audit_openpom_overlap(folds: list[int], training_csv: Path) -> pd.DataFrame:
 
 
 def run_folds(
-    folds: list[int], fingerprint: str, out_dir: Path, *, openpom_checkpoint: Path | None = None,
+    folds: list[int], fingerprint: str, results_root: Path, *, openpom_checkpoint: Path | None = None,
     openpom_training_csv: Path | None = None,
 ) -> None:
     if not folds:
         raise ValueError(f"No folds selected in {DATA_DIR}")
+    settings = {**BASELINE, "fingerprint": fingerprint}
     if fingerprint == "openpom":
-        out_dir.mkdir(parents=True, exist_ok=True)
+        settings.update(
+            openpom_checkpoint=str(openpom_checkpoint.resolve()) if openpom_checkpoint else None,
+            openpom_training_csv=str(openpom_training_csv.resolve()) if openpom_training_csv else None,
+        )
+    run_dir = start_run(
+        results_root, task="t1", experiment=f"baseline_{fingerprint}",
+        runner=Path(__file__).name, fingerprint=fingerprint, folds=folds, settings=settings,
+    )
+    if fingerprint == "openpom":
         if openpom_training_csv is None:
             print("OpenPOM checkpoint training overlap was not checked.", flush=True)
             audit = pd.DataFrame(
@@ -487,18 +484,18 @@ def run_folds(
                 print("The OpenPOM reference data overlaps held-out molecules. Scores are exploratory.", flush=True)
         audit["reference_csv"] = str(openpom_training_csv) if openpom_training_csv is not None else None
         audit["checkpoint"] = str(openpom_checkpoint)
-        audit.to_csv(out_dir / "pretraining_overlap.csv", index=False)
+        audit.to_csv(run_dir / "pretraining_overlap.csv", index=False)
     warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
     print(f"Running {FINGERPRINT_LABELS[fingerprint]} on folds: {folds}", flush=True)
     all_metrics = [
-        run_fold(fold, fingerprint, output_root=out_dir, openpom_checkpoint=openpom_checkpoint)
+        run_fold(fold, fingerprint, run_dir=run_dir, openpom_checkpoint=openpom_checkpoint)
         for fold in folds
     ]
     combined = pd.concat(all_metrics, ignore_index=True)
-    combined.to_csv(out_dir / "all_fold_metrics.csv", index=False)
     summary = summarise(combined)
-    summary.to_csv(out_dir / "summary.csv", index=False)
+    finish_run(run_dir, combined, summary)
     print("\nAcross-fold results:\n" + summary.to_string(index=False))
+    print(f"Results saved to {run_dir}")
 
 
 def main() -> None:
@@ -511,6 +508,7 @@ def main() -> None:
     parser.add_argument("--openpom-checkpoint", type=Path, help="OpenPOM checkpoint (default: .cache/openpom/checkpoint2.pt)")
     parser.add_argument("--openpom-training-csv", type=Path,
                         help="Overlap audit CSV (default for the cached checkpoint: .cache/openpom/training.csv)")
+    parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Root directory for results")
     args = parser.parse_args()
 
     if not FOLDS:
@@ -539,7 +537,7 @@ def main() -> None:
     )
 
     run_folds(
-        selected_folds, args.fingerprint, results_dir(args.fingerprint),
+        selected_folds, args.fingerprint, args.output_dir,
         openpom_checkpoint=args.openpom_checkpoint, openpom_training_csv=args.openpom_training_csv,
     )
 

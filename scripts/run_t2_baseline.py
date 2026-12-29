@@ -30,6 +30,7 @@ from src.evaluation.metrics import cosine_distance, mean_descriptor_spearman
 from src.features.morgan_fingerprint import MorganFingerprint
 from src.models.descriptor_models import MoleculeDescriptor, OrdinalMoleculeDescriptor
 from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.results import finish_run, fold_dir, start_run
 from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T2_odor_profile"
@@ -41,6 +42,7 @@ FOLDS = sorted(
     int(path.name[4:]) for path in DATA_DIR.glob("fold*")
     if path.is_dir() and path.name[4:].isdigit()
 )
+PROFILE_METRICS = ["ndcg7", "spearman", "cosine_distance"]
 
 
 def load_split(fold: int, split: str) -> tuple[pd.DataFrame, torch.Tensor, list[str]]:
@@ -133,7 +135,7 @@ def fit_classical(
 
 
 def run_fold(
-    fold: int, fingerprint: str = "morgan", *, loss_name: str = EMBEDDING["loss"], output_root: Path | None = None,
+    fold: int, fingerprint: str, *, run_dir: Path, loss_name: str = EMBEDDING["loss"],
 ) -> pd.DataFrame:
     if loss_name not in ("mse", "ordinal"):
         raise ValueError(f"Unknown loss {loss_name!r}")
@@ -173,9 +175,7 @@ def run_fold(
         model, features["train"], targets["train"], features["valid"], targets["valid"], loss_name=loss_name,
     )
     classical, best_params, search = fit_classical(features, targets, mean, scale)
-    run_name = f"t2_{fingerprint}" if loss_name == "mse" else f"t2_{fingerprint}_ordinal"
-    out_dir = (output_root or OUT_DIR) / run_name / f"fold{fold}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = fold_dir(run_dir, fold)
     torch.save({
         "model_config": config, "state_dict": model.state_dict(), "epoch": epoch,
         "descriptors": descriptors, "target_mean": mean, "target_scale": scale,
@@ -184,6 +184,10 @@ def run_fold(
     }, out_dir / "model.pt")
 
     rows = []
+    prediction_arrays = {"descriptors": np.array(descriptors)}
+    neural_model_name = (
+        "molecule_descriptor_ordinal" if loss_name == "ordinal" else "molecule_descriptor"
+    )
     with torch.no_grad():
         vectors = model.encode_descriptors()
         arrays = {"descriptors": np.array(descriptors), "descriptor_embeddings": vectors.numpy()}
@@ -197,23 +201,22 @@ def run_fold(
                     predictions = predictions.sigmoid().sum(dim=-1)
                 else:
                     predictions = (predictions * scale + mean).clamp(0, 5)
-                arrays[f"{split}_predictions"] = predictions.numpy()
+                prediction_arrays[f"{split}_predictions_{neural_model_name}"] = predictions.numpy()
                 metrics = profile_metrics(targets[split], predictions)
                 rows.append({"fingerprint": fingerprint, "fold": fold,
-                             "model": "molecule_descriptor_ordinal" if loss_name == "ordinal" else "molecule_descriptor", "epoch": epoch,
+                             "model": neural_model_name, "epoch": epoch,
                              "split": split, **metrics})
     np.savez_compressed(out_dir / "embeddings.npz", **arrays)
 
-    classical_arrays = {"descriptors": np.array(descriptors)}
     for split in ("valid", "test"):
-        classical_arrays[f"{split}_cids"] = cids[split]
-        classical_arrays[f"{split}_targets"] = targets[split].numpy()
+        prediction_arrays[f"{split}_ids"] = cids[split]
+        prediction_arrays[f"{split}_targets"] = targets[split].numpy()
         predictions_by_model = {"mean_profile": mean.expand_as(targets[split])}
         for name, estimator in classical.items():
             standardized = torch.from_numpy(estimator.predict(features[split].numpy()))
             predictions_by_model[name] = (standardized * scale + mean).clamp(0, 5)
         for name, predictions in predictions_by_model.items():
-            classical_arrays[f"{split}_predictions_{name}"] = predictions.numpy()
+            prediction_arrays[f"{split}_predictions_{name}"] = predictions.numpy()
             rows.append({"fingerprint": fingerprint, "fold": fold, "model": name,
                          "epoch": None, "split": split, **profile_metrics(targets[split], predictions)})
 
@@ -223,12 +226,23 @@ def run_fold(
                  "target_scale": scale.numpy(), "fingerprint": fingerprint,
                  "fingerprint_config": fingerprint_config, "preprocessor": preprocessor},
                 out_dir / "classical_models.joblib")
-    np.savez_compressed(out_dir / "classical_predictions.npz", **classical_arrays)
+    np.savez_compressed(out_dir / "predictions.npz", **prediction_arrays)
     results = pd.DataFrame(rows)
     results["epoch"] = results["epoch"].astype("Int64")
     results.to_csv(out_dir / "metrics.csv", index=False)
     print(f"Finished fold {fold} with {fingerprint}", flush=True)
     return results
+
+
+def summarise(results: pd.DataFrame, *, compare_losses: bool = False) -> pd.DataFrame:
+    group_columns = ["fingerprint", "model", "split"]
+    if compare_losses:
+        group_columns.append("loss")
+    groups = results.groupby(group_columns, sort=False)
+    summary = groups[PROFILE_METRICS].mean()
+    summary = summary.join(groups[PROFILE_METRICS].std().add_suffix("_std"))
+    summary["folds"] = groups["fold"].nunique()
+    return summary.reset_index()
 
 
 def main() -> None:
@@ -247,36 +261,35 @@ def main() -> None:
         parser.error(f"--n-folds must be between 1 and {len(FOLDS)}")
     fingerprints = ["morgan", "chemeleon"] if args.fingerprint == "both" else [args.fingerprint]
     losses = ("mse", "ordinal") if args.loss == "both" else (args.loss,)
-    output_root = args.output_dir or (OUT_DIR / "t2_loss_comparison" if args.loss == "both" else OUT_DIR)
+    output_root = args.output_dir or OUT_DIR
+    selected_folds = FOLDS[:args.n_folds]
     runs = []
     for name in fingerprints:
         for loss_name in losses:
-            print(f"Training {name} with {loss_name} on folds {FOLDS[:args.n_folds]}", flush=True)
+            run_dir = start_run(
+                output_root, task="t2", experiment=f"baseline_{name}_{loss_name}",
+                runner=Path(__file__).name, fingerprint=name, loss=loss_name, folds=selected_folds,
+                settings={**BASELINE, "fingerprint": name, "embedding": {**EMBEDDING, "loss": loss_name}},
+            )
+            print(f"Training {name} with {loss_name} on folds {selected_folds}", flush=True)
             results = pd.concat([
-                run_fold(fold, name, loss_name=loss_name, output_root=output_root)
-                for fold in FOLDS[:args.n_folds]
+                run_fold(fold, name, loss_name=loss_name, run_dir=run_dir)
+                for fold in selected_folds
             ], ignore_index=True)
-            run_name = f"t2_{name}" if loss_name == "mse" else f"t2_{name}_ordinal"
-            results.to_csv(output_root / run_name / "all_fold_metrics.csv", index=False)
+            finish_run(run_dir, results, summarise(results))
+            print(f"Results saved to {run_dir}")
             runs.append(results.assign(loss=loss_name))
 
-    combined = pd.concat(runs, ignore_index=True)
-    metrics = ["ndcg7", "spearman", "cosine_distance"]
-    group_columns = ["fingerprint", "model", "split"]
+    summary = summarise(pd.concat(runs, ignore_index=True), compare_losses=args.loss == "both")
     if args.loss == "both":
-        group_columns.append("loss")
-    groups = combined.groupby(group_columns, sort=False)
-    summary = groups[metrics].mean()
-    summary = summary.join(groups[metrics].std().add_suffix("_std"))
-    summary["folds"] = groups["fold"].nunique()
-    summary = summary.reset_index()
-    if args.loss == "both":
+        comparison_dir = args.output_dir or OUT_DIR / "t2_loss_comparison"
+        comparison_dir.mkdir(parents=True, exist_ok=True)
         neural = summary[summary["model"].isin(["molecule_descriptor", "molecule_descriptor_ordinal"])]
-        neural.to_csv(output_root / "summary.csv", index=False)
+        neural.to_csv(comparison_dir / "summary.csv", index=False)
     elif args.fingerprint == "both" and args.loss == "mse":
         summary.to_csv(output_root / "t2_model_comparison.csv", index=False)
         embedding_summary = summary.loc[
-            summary["model"].eq("molecule_descriptor"), ["fingerprint", "split", *metrics, "folds"]
+            summary["model"].eq("molecule_descriptor"), ["fingerprint", "split", *PROFILE_METRICS, "folds"]
         ]
         embedding_summary.to_csv(output_root / "t2_comparison.csv", index=False)
     print(summary.to_string(index=False))

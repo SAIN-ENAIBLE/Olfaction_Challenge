@@ -28,10 +28,11 @@ if not __package__:
 from src.models.base_models import t4_ridge_grid
 from src.features.morgan_fingerprint import MorganFingerprint
 from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
+from src.training.results import finish_run, fold_dir, start_run
 from src.training.training_config import load_training_config
 
 DATA_DIR = ROOT / "data" / "T4_mixture_similarity"
-OUT_DIR = ROOT / "results" / "t4_morgan"
+OUT_DIR = ROOT / "results"
 BASELINE = load_training_config("t4")["baseline"]
 SPLITS = ("train", "valid", "test")
 MIXTURE_COLUMNS = ("mixture_A_cids", "mixture_B_cids")
@@ -79,7 +80,7 @@ def run_fold(
     fold: int,
     fingerprints: dict[int, np.ndarray],
     fingerprint_config: dict,
-    output_dir: Path,
+    run_dir: Path,
     *,
     fingerprint: str = BASELINE["fingerprint"],
 ) -> pd.DataFrame:
@@ -146,7 +147,7 @@ def run_fold(
     rows = []
     arrays = {}
     for split in ("valid", "test"):
-        arrays[f"{split}_pair_ids"] = frames[split]["pair_id"].to_numpy(dtype=str)
+        arrays[f"{split}_ids"] = frames[split]["pair_id"].to_numpy(dtype=str)
         arrays[f"{split}_targets"] = targets[split]
         predictions_by_model = {
             "train_mean": np.full_like(targets[split], train_mean),
@@ -164,12 +165,11 @@ def run_fold(
                 }
             )
 
-    fold_dir = output_dir / f"fold{fold}"
-    fold_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = fold_dir(run_dir, fold)
     pd.DataFrame(search_rows).to_csv(
-        fold_dir / "hyperparameter_search.csv", index=False
+        out_dir / "hyperparameter_search.csv", index=False
     )
-    (fold_dir / "best_params.json").write_text(json.dumps(best_params, indent=2) + "\n")
+    (out_dir / "best_params.json").write_text(json.dumps(best_params, indent=2) + "\n")
     joblib.dump(
         {
             "ridge": ridge,
@@ -177,11 +177,11 @@ def run_fold(
             "fingerprint_config": fingerprint_config,
             "preprocessor": preprocessor,
         },
-        fold_dir / "models.joblib",
+        out_dir / "models.joblib",
     )
-    np.savez_compressed(fold_dir / "predictions.npz", **arrays)
+    np.savez_compressed(out_dir / "predictions.npz", **arrays)
     metrics = pd.DataFrame(rows)
-    metrics.to_csv(fold_dir / "metrics.csv", index=False)
+    metrics.to_csv(out_dir / "metrics.csv", index=False)
     print(f"Finished fold {fold} with Ridge alpha {best_params['alpha']:g}", flush=True)
     return metrics
 
@@ -197,7 +197,7 @@ def main() -> None:
         default=BASELINE["fingerprint"],
         help="Molecular features (default: %(default)s)",
     )
-    parser.add_argument("--output-dir", type=Path, help="Directory for run artifacts")
+    parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Root directory for results")
     args = parser.parse_args()
     folds = sorted(
         int(path.name[4:])
@@ -218,10 +218,12 @@ def main() -> None:
         fingerprinter = MorganFingerprint(**fingerprint_config)
     else:
         parser.error(f"Unknown fingerprint in configs/t4.yaml: {args.fingerprint!r}")
-    default_output_dir = (
-        OUT_DIR if args.fingerprint == "morgan" else OUT_DIR.with_name("t4_rdkit")
+    selected_folds = folds[:args.n_folds]
+    run_dir = start_run(
+        args.output_dir, task="t4", experiment=f"baseline_{args.fingerprint}",
+        runner=Path(__file__).name, fingerprint=args.fingerprint, folds=selected_folds,
+        settings={**BASELINE, "fingerprint": args.fingerprint, args.fingerprint: fingerprint_config},
     )
-    output_dir = args.output_dir or default_output_dir
     fingerprints = dict(
         zip(molecules["CID"], fingerprinter(molecules["SMILES"].tolist()))
     )
@@ -231,14 +233,13 @@ def main() -> None:
                 fold,
                 fingerprints,
                 fingerprint_config,
-                output_dir,
+                run_dir,
                 fingerprint=args.fingerprint,
             )
-            for fold in folds[: args.n_folds]
+            for fold in selected_folds
         ],
         ignore_index=True,
     )
-    metrics.to_csv(output_dir / "all_fold_metrics.csv", index=False)
     groups = metrics.groupby(["fingerprint", "model", "split"], sort=False)
     summary = groups.agg(
         folds=("fold", "nunique"),
@@ -247,9 +248,9 @@ def main() -> None:
         spearman_mean=("spearman", "mean"),
         spearman_std=("spearman", "std"),
     ).reset_index()
-    summary.to_csv(output_dir / "summary.csv", index=False)
+    finish_run(run_dir, metrics, summary)
     print(summary.to_string(index=False, na_rep="undefined"))
-    print(f"Results saved to {output_dir}")
+    print(f"Results saved to {run_dir}")
 
 
 if __name__ == "__main__":
