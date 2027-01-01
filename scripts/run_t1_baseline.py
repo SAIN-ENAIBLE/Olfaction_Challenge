@@ -11,13 +11,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import warnings
 from contextlib import nullcontext
-from functools import cache
 from hashlib import sha256
 from pathlib import Path
+from tempfile import mkdtemp
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -36,7 +37,7 @@ if not __package__:
 from src.models.base_models import (
     boosting_grid_classifier,
     logistic_grid,
-    mlp_grid,
+    mlp_classifier,
     random_forest_grid_classifier,
 )
 from src.load_data import load_fold
@@ -47,7 +48,7 @@ from src.evaluation.metrics import (
     summarise,
 )
 from src.features.morgan_fingerprint import MorganFingerprint
-from src.features.openpom import OpenPOM
+from src.features.openpom import OpenPOM, audit_pretraining_overlap
 from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 from src.training.results import finish_run, fold_dir, start_run
 from src.training.training_config import load_training_config
@@ -56,6 +57,7 @@ DATA_DIR = ROOT / "data" / "T1_odor_labels"
 OUT_DIR = ROOT / "results"
 BASELINE = load_training_config("t1")["baseline"]
 OPENPOM_CACHE_DIR = ROOT / ".cache" / "openpom"
+OPENPOM_PYTHON = ROOT / ".cache" / "openpom-venv" / "bin" / "python"
 DEFAULT_OPENPOM_CHECKPOINT = OPENPOM_CACHE_DIR / "checkpoint2.pt"
 DEFAULT_OPENPOM_TRAINING_CSV = OPENPOM_CACHE_DIR / "training.csv"
 FINGERPRINT_LABELS = {
@@ -176,7 +178,7 @@ def fit_candidates(x_train, y_train, x_valid, y_valid) -> tuple[dict, list[dict]
         "logistic_regression": logistic_grid(),
         "gradient_boosting": boosting_grid_classifier(),
         "random_forest": random_forest_grid_classifier(),
-        "mlp": mlp_grid(),
+        "mlp": mlp_classifier(),
     }
     best_models = {}
     best_params = {}
@@ -429,29 +431,14 @@ def run_fold(
 
 def audit_openpom_overlap(folds: list[int], training_csv: Path) -> pd.DataFrame:
     """Count exact structural matches, disregarding stereochemistry."""
-    training = pd.read_csv(training_csv)
-    column = next((name for name in ("nonStereoSMILES", "SMILES", "smiles") if name in training), None)
-    if column is None:
-        raise ValueError(f"{training_csv}: no SMILES column found")
-
-    @cache
-    def canonical(smiles: str) -> str:
-        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
-        if mol is None or mol.GetNumAtoms() == 0:
-            raise ValueError(f"Cannot audit invalid SMILES: {smiles!r}")
-        Chem.RemoveStereochemistry(mol)
-        return Chem.MolToSmiles(mol)
-
-    known = {canonical(smiles) for smiles in training[column]}
-    if not known:
-        raise ValueError(f"{training_csv}: no molecules to audit")
-    rows = []
-    for fold in folds:
-        for split in ("train", "valid", "test"):
-            smiles = pd.read_csv(DATA_DIR / f"fold{fold}" / f"{split}.csv", usecols=["SMILES"])["SMILES"]
-            overlap = sum(canonical(s) in known for s in smiles)
-            rows.append({"fold": fold, "split": split, "molecules": len(smiles), "overlap": overlap})
-    return pd.DataFrame(rows)
+    smiles_by_fold = {
+        fold: {
+            split: pd.read_csv(DATA_DIR / f"fold{fold}" / f"{split}.csv", usecols=["SMILES"])["SMILES"].tolist()
+            for split in ("train", "valid", "test")
+        }
+        for fold in folds
+    }
+    return audit_pretraining_overlap(smiles_by_fold, training_csv)
 
 
 def run_folds(
@@ -498,22 +485,135 @@ def run_folds(
     print(f"Results saved to {run_dir}")
 
 
+def verify_label_frequency(artifacts_dir: Path) -> pd.DataFrame:
+    """Check the saved frequency baseline against the original fold CSVs."""
+    fold_number = artifacts_dir.name.removeprefix("fold")
+    if fold_number == artifacts_dir.name or not fold_number.isdecimal():
+        raise ValueError(f"Expected a fold directory such as fold0, got {artifacts_dir}")
+
+    frames, targets, labels = load_fold(DATA_DIR, int(fold_number))
+    frequencies = targets["train"].mean(axis=0)
+    predictions_path = artifacts_dir / "predictions.npz"
+    if predictions_path.exists():
+        ids_key, targets_key, scores_key = "test_ids", "test_targets", "test_predictions_label_frequency"
+    else:
+        predictions_path = artifacts_dir / "test_scores.npz"
+        ids_key, targets_key, scores_key = "cids", "y_true", "score_label_frequency"
+
+    with np.load(predictions_path, allow_pickle=False) as saved:
+        np.testing.assert_array_equal(saved["labels"], labels, err_msg="Descriptor order differs")
+        np.testing.assert_array_equal(
+            saved[ids_key], frames["test"]["CID"].to_numpy(), err_msg="Test IDs differ",
+        )
+        np.testing.assert_array_equal(saved[targets_key], targets["test"], err_msg="Test targets differ")
+        np.testing.assert_array_equal(
+            saved[scores_key], np.broadcast_to(frequencies, targets["test"].shape),
+            err_msg="Test predictions differ from the training label frequencies",
+        )
+
+    metrics = pd.read_csv(artifacts_dir / "metrics.csv")
+    baseline = metrics.loc[metrics["model"].eq("label_frequency")].set_index("split")
+    if not baseline.index.is_unique:
+        raise ValueError("Saved label-frequency metrics contain duplicate splits")
+    rows = []
+    for split in ("valid", "test"):
+        observed = targets[split]
+        lrap = label_ranking_average_precision_score(observed, np.broadcast_to(frequencies, observed.shape))
+        prevalence = observed.mean(axis=0)
+        positive_prevalence = prevalence[prevalence > 0]
+        macro_ap = positive_prevalence.mean() if positive_prevalence.size else np.nan
+        score = (lrap + macro_ap) / 2
+        np.testing.assert_allclose(
+            baseline.loc[split, ["lrap", "map", "score"]].to_numpy(dtype=float),
+            [lrap, macro_ap, score], err_msg=f"Saved {split} metrics differ",
+        )
+        rows.append({"split": split, "lrap": lrap, "map": macro_ap, "score": score})
+    return pd.DataFrame(rows)
+
+
+def run_benchmark(
+    folds: list[int], results_root: Path, *, openpom_checkpoint: Path,
+    openpom_training_csv: Path | None,
+) -> Path:
+    """Run the same folds for all fingerprints and combine their test summaries."""
+    if not OPENPOM_PYTHON.is_file():
+        raise FileNotFoundError(f"OpenPOM Python environment is missing at {OPENPOM_PYTHON}")
+
+    results_root.mkdir(parents=True, exist_ok=True)
+    benchmark_dir = Path(mkdtemp(prefix="t1-benchmark.", dir=results_root.resolve()))
+    print(f"Benchmark results will be saved to {benchmark_dir}", flush=True)
+    runner = Path(__file__).resolve()
+    test_summaries = []
+
+    for fingerprint in FINGERPRINT_LABELS:
+        python = OPENPOM_PYTHON if fingerprint == "openpom" else sys.executable
+        command = [str(python), "-u", str(runner), "--fingerprint", fingerprint,
+                   "--n-folds", str(len(folds)), "--output-dir", str(benchmark_dir)]
+        if fingerprint == "openpom":
+            command.extend(["--openpom-checkpoint", str(openpom_checkpoint)])
+            if openpom_training_csv is not None:
+                command.extend(["--openpom-training-csv", str(openpom_training_csv)])
+        print(f"Running benchmark for {fingerprint}", flush=True)
+        try:
+            subprocess.run(command, check=True)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"{fingerprint} exited with status {error.returncode}. See {benchmark_dir}") from error
+
+        experiment_dir = benchmark_dir / "t1" / f"baseline_{fingerprint}"
+        metadata_paths = list(experiment_dir.glob("*/metadata.json"))
+        if len(metadata_paths) != 1:
+            raise ValueError(f"Expected one run in {experiment_dir}, found {len(metadata_paths)}")
+        metadata_path = metadata_paths[0]
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if metadata["status"] != "completed" or metadata["folds"] != folds:
+            raise ValueError(f"Expected a completed {fingerprint} run for folds {folds} in {metadata_path}")
+
+        summary = pd.read_csv(metadata_path.parent / "summary.csv")
+        test = summary.loc[summary["split"].eq("test")]
+        if len(test) != len(MODEL_ORDER) or set(test["model"]) != set(MODEL_ORDER) or not (
+            test["fingerprint"].eq(fingerprint) & test["folds"].eq(len(folds))
+        ).all():
+            raise ValueError(f"Incomplete test summary for {fingerprint} in {metadata_path.parent}")
+        test_summaries.append(test)
+
+    columns = ["fingerprint", "model", "folds", "lrap_mean", "lrap_std", "map_mean", "map_std"]
+    benchmark_path = benchmark_dir / "test_benchmarks.csv"
+    temporary_path = benchmark_path.with_suffix(".csv.tmp")
+    benchmark = pd.concat(test_summaries, ignore_index=True)[columns].sort_values(["model", "fingerprint"])
+    benchmark.to_csv(temporary_path, index=False)
+    temporary_path.replace(benchmark_path)
+    return benchmark_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--n-folds", type=int, default=None,
                         help="Number of folds to run (default: all available folds).")
-    parser.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS),
-                        default=BASELINE["fingerprint"],
-                        help="Choice of fingerprint to run over each fold (default: %(default)s).")
     parser.add_argument("--openpom-checkpoint", type=Path, help="OpenPOM checkpoint (default: .cache/openpom/checkpoint2.pt)")
     parser.add_argument("--openpom-training-csv", type=Path,
                         help="Overlap audit CSV (default for the cached checkpoint: .cache/openpom/training.csv)")
     parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Root directory for results")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fingerprint", type=str.lower, choices=tuple(FINGERPRINT_LABELS),
+                      default=BASELINE["fingerprint"],
+                      help="Choice of fingerprint to run over each fold (default: %(default)s).")
+    mode.add_argument("--benchmark", action="store_true", help="Run all four fingerprints and write a combined test CSV")
+    mode.add_argument("--verify-label-frequency", type=Path, metavar="FOLD_DIR",
+                      help="Verify the label-frequency baseline in a saved fold")
     args = parser.parse_args()
+
+    if args.verify_label_frequency is not None:
+        try:
+            summary = verify_label_frequency(args.verify_label_frequency)
+        except (AssertionError, KeyError, OSError, ValueError) as error:
+            parser.exit(1, f"Label-frequency verification failed: {error}\n")
+        print(f"Verified label-frequency baseline in {args.verify_label_frequency}")
+        print(summary.to_string(index=False, float_format="{:.6f}".format))
+        return
 
     if not FOLDS:
         parser.error(f"No fold directories found in {DATA_DIR}.")
-    if args.fingerprint == "openpom":
+    if args.benchmark or args.fingerprint == "openpom":
         args.openpom_checkpoint = args.openpom_checkpoint or DEFAULT_OPENPOM_CHECKPOINT
         if not args.openpom_checkpoint.is_file():
             parser.error(f"OpenPOM checkpoint not found at {args.openpom_checkpoint}. Use --openpom-checkpoint to provide one.")
@@ -526,7 +626,7 @@ def main() -> None:
         if args.openpom_training_csv is not None and not args.openpom_training_csv.is_file():
             parser.error("--openpom-training-csv must point to an existing file")
     elif args.openpom_checkpoint is not None or args.openpom_training_csv is not None:
-        parser.error("OpenPOM arguments require --fingerprint openpom")
+        parser.error("OpenPOM arguments require --fingerprint openpom or --benchmark")
 
     if args.n_folds is not None:
         if not 1 <= args.n_folds <= len(FOLDS):
@@ -535,6 +635,17 @@ def main() -> None:
     selected_folds = (
         FOLDS if args.n_folds is None else FOLDS[:args.n_folds]
     )
+
+    if args.benchmark:
+        try:
+            benchmark_path = run_benchmark(
+                selected_folds, args.output_dir, openpom_checkpoint=args.openpom_checkpoint,
+                openpom_training_csv=args.openpom_training_csv,
+            )
+        except (KeyError, OSError, RuntimeError, ValueError) as error:
+            parser.exit(1, f"T1 benchmark failed: {error}\n")
+        print(f"Combined test benchmarks saved to {benchmark_path}")
+        return
 
     run_folds(
         selected_folds, args.fingerprint, args.output_dir,

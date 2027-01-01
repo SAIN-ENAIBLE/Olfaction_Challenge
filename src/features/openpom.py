@@ -1,10 +1,45 @@
 """Extract molecular odor embeddings with a pretrained OpenPOM model."""
 
+import argparse
+import os
+from functools import cache
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
-from rdkit.Chem import Mol
+from rdkit.Chem import Mol, MolFromSmiles, MolToSmiles, RemoveStereochemistry
+
+
+def audit_pretraining_overlap(
+    smiles_by_fold: dict[int, dict[str, list[str]]], training_csv: Path | None,
+) -> pd.DataFrame:
+    """Count exact structure matches against an OpenPOM training reference."""
+    @cache
+    def canonical(smiles: str) -> str:
+        molecule = MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if molecule is None or molecule.GetNumAtoms() == 0:
+            raise ValueError(f"Cannot audit invalid SMILES: {smiles!r}")
+        RemoveStereochemistry(molecule)
+        return MolToSmiles(molecule)
+
+    known = None
+    if training_csv is not None:
+        training = pd.read_csv(training_csv)
+        column = next((name for name in ("nonStereoSMILES", "SMILES", "smiles") if name in training), None)
+        if column is None:
+            raise ValueError(f"{training_csv}: no SMILES column found")
+        known = {canonical(smiles) for smiles in training[column]}
+        if not known:
+            raise ValueError(f"{training_csv}: no molecules to audit")
+
+    return pd.DataFrame([
+        {"fold": fold, "split": split, "molecules": len(smiles),
+         "overlap": None if known is None else sum(canonical(value) in known for value in smiles)}
+        for fold, splits in smiles_by_fold.items()
+        for split, smiles in splits.items()
+    ])
+
 
 class OpenPOM:
     """Extract odor embeddings from a local OpenPOM classification checkpoint."""
@@ -72,3 +107,19 @@ class OpenPOM:
             if not isinstance(graph, GraphData):
                 raise ValueError(f"OpenPOM could not featurize molecule at index {index}")
         return self.model.predict_embedding(NumpyDataset(graphs))
+
+
+def main() -> None:
+    """Extract embeddings in the OpenPOM environment for a training runner."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("smiles", type=Path, help="NumPy array of SMILES strings")
+    parser.add_argument("output", type=Path, help="Output NumPy feature matrix")
+    args = parser.parse_args()
+    os.environ.setdefault("DGLBACKEND", "pytorch")
+    molecules = np.load(args.smiles, allow_pickle=False).tolist()
+    np.save(args.output, OpenPOM(args.checkpoint)(molecules), allow_pickle=False)
+
+
+if __name__ == "__main__":
+    main()

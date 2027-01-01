@@ -25,14 +25,18 @@ def macro_mean_average_precision(y_true: np.ndarray, y_score: np.ndarray) -> flo
     return float(np.nanmean(per_label)) if np.isfinite(per_label).any() else float("nan")
 
 
+def descriptor_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
+    """Return one rank correlation per descriptor, with NaN for constant columns."""
+    return np.array([
+        spearmanr(actual, predicted).statistic if np.ptp(actual) > 0 and np.ptp(predicted) > 0 else np.nan
+        for actual, predicted in zip(y_true.T, y_pred.T, strict=True)
+    ])
+
+
 def mean_descriptor_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Average rank correlations across nonconstant descriptor columns."""
-    correlations = [
-        spearmanr(actual, predicted).statistic
-        for actual, predicted in zip(y_true.T, y_pred.T)
-        if np.ptp(actual) > 0 and np.ptp(predicted) > 0
-    ]
-    return float(np.mean(correlations)) if correlations else float("nan")
+    correlations = descriptor_spearman(y_true, y_pred)
+    return float(np.nanmean(correlations)) if np.isfinite(correlations).any() else float("nan")
 
 
 def cosine_distance(y_true: np.ndarray, y_pred: np.ndarray) -> float:

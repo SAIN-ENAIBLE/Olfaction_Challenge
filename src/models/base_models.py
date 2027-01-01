@@ -16,6 +16,7 @@ from sklearn.ensemble import (
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.multioutput import MultiOutputRegressor
+from sklearn.neighbors import KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -71,7 +72,7 @@ def random_forest_grid_classifier(seed: int | None = None) -> list[dict]:
     return _seeded_grid("t1", "random_forest", build, seed)
 
 
-def mlp_grid(seed: int | None = None) -> list[dict]:
+def mlp_classifier(seed: int | None = None) -> list[dict]:
     def build(hidden_layer_sizes, **params):
         estimator = MLPClassifier(hidden_layer_sizes=tuple(hidden_layer_sizes), **params)
         return Pipeline([("scaler", StandardScaler()), ("clf", estimator)])
@@ -82,7 +83,7 @@ def mlp_grid(seed: int | None = None) -> list[dict]:
 # Task 2: odor profile regression
 
 
-def t2_ridge_grid() -> list[dict]:
+def profile_ridge_grid() -> list[dict]:
     def build(**params):
         return make_pipeline(StandardScaler(), Ridge(**params))
 
@@ -103,7 +104,7 @@ def random_forest_grid_regressor(seed: int | None = None) -> list[dict]:
     return _seeded_grid("t2", "random_forest", build, seed)
 
 
-def t2_mlp_grid(seed: int | None = None) -> list[dict]:
+def mlp_regressor(seed: int | None = None) -> list[dict]:
     def build(hidden_layer_sizes, **params):
         return make_pipeline(StandardScaler(), MLPRegressor(hidden_layer_sizes=tuple(hidden_layer_sizes), **params))
 
@@ -114,8 +115,19 @@ def t2_mlp_grid(seed: int | None = None) -> list[dict]:
     return candidates
 
 
+def knn_regressor(n_train: int, *, fingerprint: str = "morgan") -> list[dict]:
+    settings = load_training_config("t2")["baseline"]["models"]["knn"]
+    distance = settings["representations"][fingerprint]
+    grid = {**settings["grid"], **{name: [value] for name, value in distance.items()}}
+    candidates = _grid({"grid": grid}, KNeighborsRegressor)
+    eligible = [spec for spec in candidates if spec["params"]["n_neighbors"] <= n_train]
+    if not eligible:
+        raise ValueError(f"No configured KNN candidate can fit {n_train} training molecules")
+    return eligible
+
+
 # Task 4: mixture distance regression
 
 
-def t4_ridge_grid() -> list[dict]:
+def mixture_ridge_grid() -> list[dict]:
     return _grid(load_training_config("t4")["baseline"]["models"]["ridge"], Ridge)
