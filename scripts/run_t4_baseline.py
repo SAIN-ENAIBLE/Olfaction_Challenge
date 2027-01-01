@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from src.models.base_models import t4_ridge_grid
+from src.models.base_models import mixture_ridge_grid
 from src.features.morgan_fingerprint import MorganFingerprint
 from src.features.rdkit_descriptors import RDKitDescriptors, fit_rdkit_preprocessor
 from src.training.results import finish_run, fold_dir, start_run
@@ -131,7 +131,7 @@ def run_fold(
 
     search_rows = []
     models = {}
-    for spec in t4_ridge_grid():
+    for spec in mixture_ridge_grid():
         alpha = spec["params"]["alpha"]
         model = spec["build"]()
         model.fit(features["train"], targets["train"])

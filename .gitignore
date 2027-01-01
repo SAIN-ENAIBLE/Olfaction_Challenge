@@ -70,3 +70,8 @@ mlruns/
 
 # Node (if tooling is added later)
 node_modules/
+AGENT_HISTORY.md
+PROJECT_PLAN.md
+/requirements-openpom.in
+/requirements-openpom.txt
+tests/

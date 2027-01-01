@@ -22,13 +22,16 @@ from chemprop.nn import RegressionFFN
 from rdkit.Chem import Mol, MolFromSmiles
 
 
+def chemeleon_checkpoint_path() -> Path:
+    return Path.home() / ".chemprop" / "chemeleon_mp.pt"
+
+
 class CheMeleonFingerprint:
     def __init__(self, device: str | torch.device | None = None):
         self.featurizer = featurizers.SimpleMoleculeMolGraphFeaturizer()
         agg = nn.MeanAggregation()
-        ckpt_dir = Path().home() / ".chemprop"
-        ckpt_dir.mkdir(exist_ok=True)
-        mp_path = ckpt_dir / "chemeleon_mp.pt"
+        mp_path = chemeleon_checkpoint_path()
+        mp_path.parent.mkdir(exist_ok=True)
         if not mp_path.exists():
             urlretrieve(
                 r"https://zenodo.org/records/15460715/files/chemeleon_mp.pt",
